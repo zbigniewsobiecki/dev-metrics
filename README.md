@@ -1,135 +1,122 @@
 # dev-metrics
 
-Local-first SDLC metrics platform. Ingest raw data from **GitHub** and **Jira** into a local SQLite database, then serve a dashboard with the metrics that actually inform team decisions — DORA four keys, flow metrics + Cumulative Flow Diagram, **flow efficiency with per-cause gate breakdown** (code-review / QA / deploy / external-blocker), PR cycle time breakdown, review health + iteration count, sprint say-do ratio, CI/CD pipelines health, outliers (including status-hop "ping-pong" tickets), bottlenecks, hotspots.
+[![CI](https://github.com/zbigniewsobiecki/dev-metrics/actions/workflows/ci.yml/badge.svg)](https://github.com/zbigniewsobiecki/dev-metrics/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node.js 22+](https://img.shields.io/badge/node-%3E%3D22-brightgreen)](https://nodejs.org/)
 
-## Principles
+> **Local-first SDLC metrics. Pull GitHub + Jira into a single SQLite file, serve an honest dashboard and a first-class query CLI.**
 
-- **Team-level aggregation.** No engineer leaderboards. Ever. (See [`docs/anti-patterns.md`](docs/anti-patterns.md).)
-- **Medians + percentiles, never lone means.** All distributional metrics report P50/P75/P85/P95 in skew-honest boxplots.
-- **Honest small-sample reporting.** Every distributional card carries a colour-coded `n=` badge: red <30, amber 30–100, green ≥100. No bootstrap CIs because the badge captures the honesty signal at 1% of the cost.
-- **SPACE-framework framing.** Every metric is tagged with which SPACE dimension(s) it serves (Satisfaction / Performance / Activity / Communication / Efficiency) — reinforces the multidimensional stance and discourages collapsing the dashboard into "the one number."
-- **Definitions alongside data.** Every metric surfaces its definition, formula, CHAOSS ID, sample size, SPACE dimensions, and proxy disclosure.
-- **Prerequisites validated.** If a metric can't be computed honestly (e.g., workflow lacks waiting states for flow efficiency, or a Jira board has no column configuration for CFD), the UI shows a warning — not a wrong number.
-- **Trends inline.** 12-week trend sparklines live on every distributional metric card. No standalone `/trends` page; trend lives next to the snapshot.
-- **Actionable empty-states.** Where a metric has no data, the UI surfaces the likely cause (config, sync window, deploy strategy) with a docs link — never an empty card.
-- **Raw JSON preserved.** Every API response is stored alongside normalized columns so fields can be re-derived without re-fetching.
+A single TypeScript binary that ingests your team's data, computes DORA, flow efficiency (with per-cause gate breakdown), PR cycle, review health, sprint say-do, CI health, outliers, and bottlenecks — and **refuses to do the things engineering dashboards usually get wrong**: no individual leaderboards, no lone arithmetic means dressed as verdicts, no fake confidence intervals on tiny samples.
 
-## Quickstart
+I built it because every commercial option either demanded I host a Kubernetes cluster, reported a single mean and pretended it was the truth, or ranked engineers against each other. None of those are tools I want pointed at a team I care about.
+
+---
+
+## ⚡ Quickstart
 
 ```bash
 pnpm install
-pnpm dev-metrics init           # interactive credential setup
+pnpm dev-metrics init           # interactive credential setup, writes example config
 pnpm dev-metrics sync --from 2025-01-01 \
   --repos owner/repo1,owner/repo2 \
   --jira-projects ABC,XYZ
 pnpm dev-metrics serve          # open http://localhost:4711
 ```
 
-## Query CLI
+Credentials live in the OS keychain, not in config. Everything else is one editable YAML file ([`dev-metrics.config.example.yaml`](./dev-metrics.config.example.yaml)) — repos, Jira projects, teams, holidays, deploy strategies, flow-status classification.
 
-For terminal + automation use there's a first-class query CLI. No URL-assembly, no `curl`, no `jq` — and `serve` does **not** need to be running (the CLI reads directly from SQLite via the same shared handlers the HTTP routes use).
+---
+
+## 🎯 What makes it different
+
+- **Local-first.** One SQLite file. No services to deploy, no Postgres + Redis + Docker compose, no cloud bills. Your data never leaves your laptop.
+- **Distributional, not central-tendency.** Every cycle-time metric ships as **P50 / P75 / P85 / P95** in skew-honest boxplots. There is no `mean` field on `Distribution` objects, and no UI component that would render one.
+- **Honest small-sample reporting.** Every distributional card carries a colour-coded `n=` badge: red <30, amber 30–100, green ≥100. No bootstrap CIs — the badge captures the honesty signal at 1% of the cost.
+- **SPACE-tagged everywhere.** Every metric is labelled with the SPACE dimensions it serves (Satisfaction / Performance / Activity / Communication / Efficiency). Discourages the temptation to collapse the dashboard into "the one number."
+- **Prerequisite-validated.** If a metric can't be computed honestly (no Jira board configured for CFD, no deploy signal wired up, sample too small for flow efficiency), the UI surfaces a warning — not a wrong number with a confident colour.
+- **Config-driven flow efficiency.** Active vs waiting time per resolved Jira issue, with a per-cause gate breakdown — code review, QA, deploy/release window, external blocker — classified through a regex config so the same binary works across any Jira workflow.
+- **Refuses to support engineer leaderboards.** See [`docs/anti-patterns.md`](./docs/anti-patterns.md). Aggregation is team-level only. There is no view that ranks individual engineers, and no API route that returns per-engineer aggregates for performance metrics.
+
+---
+
+## 🔎 Query CLI
+
+For terminal + automation use there's a first-class query CLI that reads SQLite directly. No URL-assembly, no `curl`, no `jq` — and `serve` does **not** need to be running.
 
 ```bash
-# Discover every metric (id, category, SPACE, one-liner)
-pnpm dev-metrics list
-
-# DORA for the last month, filtered to a team
-pnpm dev-metrics get dora --from 30d --team platform
-
-# PR cycle time breakdown, piped through jq externally if you want
-pnpm dev-metrics get pr-cycle --from 30d --team platform --json | jq .data
-
-# 12-week trend of PR pickup P85
+pnpm dev-metrics list                                          # every metric (id, SPACE, one-liner)
+pnpm dev-metrics get dora --from 30d --team platform           # DORA for the last month
+pnpm dev-metrics get pr-cycle --from 30d --json | jq .data     # pipe-friendly JSON envelope
 pnpm dev-metrics trend pr_cycle_pickup --percentile p85 --weeks 12
-
-# Drill-through
-pnpm dev-metrics pr 12345
-pnpm dev-metrics issue ACME-123
-
-# Scope + boards + catalog — same shape as the HTTP routes
-pnpm dev-metrics scope --from 30d
-pnpm dev-metrics boards
-pnpm dev-metrics catalog
+pnpm dev-metrics pr 12345                                      # drill-through
+pnpm dev-metrics issue ACME-123                                # drill-through
+pnpm dev-metrics scope --from 30d                              # what's actually in the DB
 ```
 
-Defaults: `--from` is **30 days ago**, `--to` is **now**. Env vars `DEV_METRICS_FROM`, `DEV_METRICS_TO`, `DEV_METRICS_REPOS`, `DEV_METRICS_JIRA_PROJECTS`, `DEV_METRICS_TEAM` override defaults; explicit flags beat env. Output is a human table in a TTY, JSON envelope when piped; `--json` / `--table` / `--csv` are explicit overrides.
+`dev-metrics get <metric> --help` surfaces the metric's definition, formula, prerequisites, proxy disclosure, SPACE dimensions, and a worked example. Output auto-switches between human-readable table (TTY) and JSON envelope (piped); `--json` / `--csv` / `--table` force the choice.
 
-Exit codes: `0` success, `1` unexpected error, `2` misuse (unknown metric, bad flag), `3` prereq missing (e.g. no board configured for CFD), `4` DB not initialised (run `dev-metrics sync` first).
+Exit codes are scripting-friendly: `0` ok, `1` unexpected error, `2` misuse, `3` prerequisite missing, `4` DB not initialised.
 
-`dev-metrics get <metric> --help` surfaces the metric's definition, formula, prerequisites, proxy disclosure, SPACE dimensions, and an example invocation.
+---
 
-## Linked work (Jira ↔ GitHub stitching)
+## 🔗 Jira ↔ GitHub stitching
 
-Every synced PR and commit is scanned for Jira-key references (branch ref, PR title, PR body, commit messages + Git trailers). Matches are persisted to `jira_issue_pr_links` / `jira_issue_commit_links` with **per-row provenance** — each row records its `source` (branch / title / body / commit_msg / commit_footer), `confidence` tier (`strong` / `medium` / `weak`), and the matched `context_snippet`. Links only land if the key's project prefix is present in `jira_projects` — the allowlist is the main false-positive defence against tokens like `UTF-8`, `RFC-2119`, or `CVE-2023-1234`.
+Every synced PR and commit is scanned for Jira-key references in the branch ref, PR title, PR body, commit messages, and Git trailers. Matches are persisted with **per-row provenance** — each link records its source, confidence tier, and the matched context snippet. The Jira-project allowlist is the false-positive defence against tokens like `UTF-8`, `RFC-2119`, or `CVE-2023-1234`.
 
 ```bash
-# What ships this ticket?
-pnpm dev-metrics links --issue ACME-6683
-
-# What tickets does this PR reference?
-pnpm dev-metrics links --pr 3891
-
-# Only medium-or-better links (default), or loosen to see debug-tier rows
-pnpm dev-metrics links --issue ACME-6683 --min-confidence weak
-
-# Aggregates: counts by confidence / source / project
-pnpm dev-metrics links --stats
-
-# Rebuild every link from stored raw_json (no GitHub/Jira calls)
-pnpm dev-metrics maintenance relink
-
-# After removing a Jira project from config, drop its orphaned links
-pnpm dev-metrics maintenance cleanup-orphan-links --dry-run
-pnpm dev-metrics maintenance cleanup-orphan-links
+pnpm dev-metrics links --issue ACME-6683       # what ships this ticket?
+pnpm dev-metrics links --pr 3891               # which tickets does this PR reference?
+pnpm dev-metrics links --stats                 # aggregates by confidence / source / project
+pnpm dev-metrics maintenance relink            # rebuild every link from raw_json, no API calls
 ```
 
-The `issue <key>` and `pr <id>` drill-through commands include a "linked PRs / commits / issues" section — the primary issue for a PR is marked explicitly. Confidence tiers: matches inside code fences or URLs are rejected outright; lowercase / mixed-case keys (`Acme-1234`) match but are demoted one tier to signal a broken convention.
+Optional: set `jira.devStatusLinking: true` in config to corroborate links against Atlassian's dev-status API. Details in [`docs/configuration.md`](./docs/configuration.md).
 
-**Optional: Atlassian dev-status corroboration.** Set `jira.devStatusLinking: true` in config to have sync query Atlassian's dev-status API per issue and write corroborating `source=dev_status_api` / `confidence=strong` rows — see [`docs/configuration.md`](docs/configuration.md) for caveats (silent on empty / 404 tenants; costs ~2 API calls per synced issue).
+---
 
-## Commands
+## 🎨 Frontend
 
-| Command | Purpose |
-|---|---|
-| `dev-metrics init` | Write example config, create SQLite DB, prompt for credentials, validate |
-| `dev-metrics sync` | Pull GitHub + Jira data incrementally |
-| `dev-metrics sync --source github` | GitHub only |
-| `dev-metrics sync --source jira` | Jira only |
-| `dev-metrics sync --full-resync` | Ignore watermarks, re-fetch everything |
-| `dev-metrics serve` | Start local HTTP + web UI |
-| `dev-metrics list` | List every available metric (id, category, SPACE, definition) |
-| `dev-metrics get <metric>` | Fetch a single metric (or metric group) from the local SQLite DB |
-| `dev-metrics trend <metric>` | 12-week on-demand trend for metrics that support it |
-| `dev-metrics pr <id>` / `issue <key>` | Drill-through PR / issue detail |
-| `dev-metrics scope` / `boards` / `catalog` | Meta commands matching `/api/scope-summary` / `/api/boards` / `/api/metrics/catalog` |
+The dashboard is an editorial, honesty-first React + TypeScript app:
 
-## Frontend
+- **OKLCH design tokens**, first-class light and dark themes, `prefers-color-scheme` default with a manual toggle.
+- **Chart primitive layer** over Recharts — every chart shares tooltip, legend, axis, gradient, and reveal behaviour.
+- **Editorial typography**: Inter + JetBrains Mono, self-hosted via `@fontsource`; tabular numerics via `.num`.
+- **Keyboard-first controls**: collapsible nav, date-range picker with presets, searchable multi-select popovers, segmented toggles.
+- **Honesty as design voice**: small-N accent strip on every card, `PrereqWarning` replacing faded yellow boxes, footer declaration always present.
 
-The dashboard is an editorial, honesty-first React + TypeScript app. Key conventions:
+See [`docs/design-system.md`](./docs/design-system.md) for the full reference.
 
-- **OKLCH design tokens** with first-class light and dark themes; `prefers-color-scheme` default, manual toggle in the header, persisted in localStorage.
-- **Chart primitive layer** over Recharts: every chart shares tooltip, legend, axis, gradient, and fade-in reveal behaviour. Six-entry palette defined in tokens.
-- **Editorial typography**: Inter (sans) + JetBrains Mono (mono), self-hosted via `@fontsource`; 5-step size scale; tabular numerics via `.num`.
-- **Keyboard-first controls**: collapsible sidebar navigation, date-range picker with presets, searchable multi-select popovers, segmented toggles.
-- **Honesty as design voice**: small-N colour-coded accent strip on every card, `PrereqWarning` replacing faded yellow boxes, footer declaration always present.
-- **CI-enforced patterns**: skeleton loading, `ErrorCard` with retry, redesigned `EmptyState` — all audited against regressions in `web/src/audits/`.
+---
 
-See [`docs/design-system.md`](docs/design-system.md) for the full reference (tokens, typography, charts, components, controls, integration conventions).
+## 📚 Documentation
 
-## Documentation
+- [Architecture](./docs/architecture.md) — services, data flow, where state lives
+- [Metric definitions](./docs/metrics.md) — every metric's formula, proxy, CHAOSS ID, SPACE tag
+- [Configuration](./docs/configuration.md) — the YAML, deploy strategies, flow classification
+- [Design system](./docs/design-system.md) — tokens, typography, charts, components, audits
+- [API authentication](./docs/api-auth.md)
+- [Sync semantics](./docs/sync.md) — incremental fetch, watermarks, idempotency
+- [Anti-patterns this tool refuses to support](./docs/anti-patterns.md)
 
-- [Architecture](docs/architecture.md)
-- [Design system](docs/design-system.md)
-- [Metric definitions](docs/metrics.md)
-- [Configuration](docs/configuration.md)
-- [API authentication](docs/api-auth.md)
-- [Sync semantics](docs/sync.md)
-- [Anti-patterns this tool refuses to support](docs/anti-patterns.md)
+---
 
-## Why not DevLake?
+## ❓ Why not DevLake?
 
-[Apache DevLake](https://github.com/apache/incubator-devlake) is broader (30+ connectors) and battle-tested. If you want enterprise breadth with Docker + MySQL + Grafana, use it. This tool exists for the local-first, single-user, TypeScript-native, SQLite-portable case where DevLake is overkill.
+[Apache DevLake](https://github.com/apache/incubator-devlake) is broader (30+ connectors) and battle-tested. If you want enterprise breadth with Docker + MySQL + Grafana, use it. dev-metrics exists for the local-first, single-user, TypeScript-native, SQLite-portable case where DevLake is overkill — and where the honesty signals (n-badges, distributional reporting, refused anti-patterns) matter more than connector count.
 
-## License
+---
 
-MIT
+## 🤝 Contributing
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm test
+pnpm lint
+```
+
+PRs welcome. The codebase follows a spec-driven flow — see [`docs/specs/`](./docs/specs/) and [`docs/plans/`](./docs/plans/) for the conventions and to understand how a feature lands end-to-end.
+
+## 📄 License
+
+MIT — see [LICENSE](./LICENSE).
