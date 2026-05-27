@@ -1,0 +1,337 @@
+---
+id: 001
+slug: sdlc-metrics-platform
+plan: 2
+plan_slug: github-ingest
+level: plan
+parent_spec: docs/specs/001-sdlc-metrics-platform.md
+depends_on: [1-foundation.md]
+status: done
+---
+
+# 001/2: GitHub ingestion — Octokit client, raw data sync into SQLite
+
+> Part 2 of 5 in the 001-sdlc-metrics-platform plan. See [parent spec](../../specs/001-sdlc-metrics-platform.md).
+
+## Summary
+
+Makes `dev-metrics sync --source github` actually pull data. Wires Octokit with throttling, retry, paginate, and GraphQL plugins; adds GitHub credential validation to the `init` flow; implements incremental ingestion of every GitHub resource named in the schema (PRs, reviews, review comments, issue comments, commits, issues, timeline events, workflow runs, deployments, check runs, statuses) into the tables defined by plan 1.
+
+This plan ships **curl-testable raw data** — after running `sync --source github`, operators can open `dev-metrics.db` in `sqlite3` and query the tables. It does not ship metric computations or any UI.
+
+Runs in parallel with plan 3 (Jira ingestion). Either can land first.
+
+**Components delivered:**
+- `src/github/client.ts` — Octokit factory with plugins
+- `src/github/validate.ts` — credential validation
+- `src/github/ingest/*.ts` — per-resource ingestion modules
+- `src/github/etag-cache.ts` — conditional-request helper using the `http_cache` table
+- `src/github/watermark.ts` — per-(resource, repo) watermark read/write
+- Updates to `src/cli/init.ts` (validate step) and `src/cli/sync.ts` (GitHub source handler)
+- Updates to `docs/api-auth.md`, `docs/sync.md`, `docs/configuration.md`
+
+**Deferred to later plans in this spec:**
+- Jira ingestion (plan 3)
+- Orchestration when `--source` is `all` or unspecified (plan 4)
+- Metric computation, server, UI (plans 4, 5)
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC #1 (init validates credentials) — **partial** (GitHub validation added; Jira validation in plan 3)
+- Spec AC #2 (sync streams progress, rate-limit, no silent drops) — **partial** (GitHub side; Jira in plan 3; full orchestration in plan 4)
+- Spec AC #3 (incremental + `--full-resync`) — **partial** (GitHub side)
+- Spec AC #4 (SQLite populated with GitHub tables including raw JSON) — **partial** (GitHub side)
+- Spec AC #16 (10 repos + 5 Jira projects / 1yr in under 30 min) — **partial** (the GitHub half; must be fast enough that 10 repos of 1yr completes within ~20 min on a typical laptop)
+- Spec AC #17 (rate-limit respect, honor Retry-After) — **partial** (GitHub side)
+
+---
+
+## Depends On
+
+- Plan 1 (foundation) — provides SQLite schema (tables `gh_*`, `users`, `http_cache`, `sync_watermarks`), credential storage, CLI shell, logger, progress reporter, date helpers.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Octokit client factory
+
+**Tests first** (`src/github/client.test.ts`):
+- `createClient({token}) returns an Octokit with rest + graphql + paginate + throttling + retry plugins`
+- `onRateLimit hook logs at warn and retries twice on primary limit`
+- `onSecondaryRateLimit hook logs at warn and returns true to retry once`
+- `throws a typed AuthError on 401 responses`
+
+**Implementation** (`src/github/client.ts`):
+- `interface GitHubClientOptions { token: string; userAgent?: string }`
+- `createClient(opts): Octokit` — composes `Octokit` with `restEndpointMethods`, `paginateRest`, `paginateGraphQL`, `throttling`, `retry`.
+- Throttling: `onRateLimit(retryAfter, options, octokit, retryCount) => retryCount < 2`; `onSecondaryRateLimit` same shape with retryCount < 1.
+- Export `class AuthError extends Error` with `cause`.
+
+### 2. GitHub credential validation
+
+**Tests first** (`src/github/validate.test.ts`):
+- `validateGitHubToken(client) calls /user and returns {login, scopes}`
+- `validateGitHubToken throws AuthError on 401`
+- `validateGitHubToken returns warning when token missing 'repo' scope`
+
+**Implementation** (`src/github/validate.ts`):
+- `validateGitHubToken(client: Octokit): Promise<{ login: string; scopes: string[]; warnings: string[] }>`
+- Calls `GET /user`, reads `x-oauth-scopes` header, returns shape above.
+
+**CLI wiring update** (`src/cli/init.ts`):
+- After storing the token in the keychain, call `validateGitHubToken` and either print the logged-in user or surface the auth error actionably (with instructions on where to regenerate the token).
+- If the user passes `--skip-github` or leaves the token blank, skip validation.
+
+### 3. ETag conditional-request helper
+
+**Tests first** (`src/github/etag-cache.test.ts`):
+- `getWithETag returns cached response body when server returns 304`
+- `getWithETag stores etag + last-modified on 200 response`
+- `getWithETag handles missing etag gracefully`
+- `304 responses do not increment rate-limit consumption (asserted via rate-limit headers)`
+
+**Implementation** (`src/github/etag-cache.ts`):
+- `withETag(client, url, requestFn, db): Promise<{data, fromCache: boolean}>` — looks up `http_cache.etag` for `url`, adds `If-None-Match` header, calls `requestFn`, on 304 returns cached body, on 200 stores new etag + body in normalized tables (caller provides the body-storage callback).
+- Body storage is the caller's responsibility — helper only manages the cache-validation dance.
+
+### 4. Watermark helpers
+
+**Tests first** (`src/github/watermark.test.ts`):
+- `readWatermark('pr', 'owner/repo') returns null when absent`
+- `writeWatermark('pr', 'owner/repo', ts) upserts`
+- `bumpWatermark advances only forward — older ts is ignored`
+
+**Implementation** (`src/github/watermark.ts`):
+- `readWatermark(kind, scope): string | null`
+- `writeWatermark(kind, scope, lastUpdatedAt, cursor?): void`
+- `bumpWatermark(kind, scope, candidateUpdatedAt): void`
+
+### 5. Repositories ingestion
+
+**Tests first** (`src/github/ingest/repositories.test.ts`):
+- `ingestRepository upserts row into gh_repositories with raw_json`
+- `ingestRepository is idempotent on re-run`
+- `ingestRepository updates pushed_at on subsequent sync`
+
+**Implementation** (`src/github/ingest/repositories.ts`):
+- `ingestRepository(client, db, owner, name): Promise<{repoId: number}>`
+- Calls `GET /repos/{owner}/{repo}`, upserts normalized columns + `raw_json`.
+
+### 6. Pull requests ingestion (GraphQL primary, REST fallback)
+
+**Tests first** (`src/github/ingest/pull-requests.test.ts`):
+- `ingestPullRequests uses GraphQL to fetch PRs ordered by UPDATED_AT DESC`
+- `stops paginating when a PR's updatedAt is older than the watermark`
+- `stores additions/deletions/changedFiles/commitsCount correctly (from GraphQL nested fields)`
+- `persists labels, assignees, requested reviewers (individual + team)`
+- `persists draft and merged booleans distinctly`
+- `full-resync path ignores watermark and re-fetches all`
+- `bot users are stored with type='Bot' without excluding them at ingest (filtering is a metric-layer concern)`
+- `mergeable_state=null is accepted and stored`
+
+**Implementation** (`src/github/ingest/pull-requests.ts`):
+- `ingestPullRequests(client, db, {owner, repo, since, fullResync, progress}): Promise<{count: number}>`
+- GraphQL query: `repository.pullRequests(first:50, orderBy:{field:UPDATED_AT, direction:DESC}, after:$cursor, states:[OPEN, CLOSED, MERGED])` with nested `reviews(first:50)`, `reviewRequests(first:50)`, `labels(first:50)`, `assignees(first:10)`, `commits(first:100)`, `timelineItems(first:100, itemTypes:[…])`.
+- Upserts to `gh_pull_requests`, `gh_pr_labels`, `gh_pr_assignees`, `gh_pr_requested_reviewers`, `gh_pr_commits`. Also upserts users referenced.
+- Progress reports every page with PR count + rate-limit remaining.
+
+### 7. Reviews & comment ingestion
+
+**Tests first** (`src/github/ingest/reviews.test.ts`):
+- `ingestReviews stores each submitted review with state, submitted_at, body`
+- `pending reviews (submitted_at==null) are skipped`
+- `a reviewer with multiple reviews on same PR stores multiple rows (no dedupe by (pr,user))`
+- `ingestReviewComments links to review_id when present, null otherwise`
+- `in_reply_to_id threading is preserved`
+- `position=null after force-push is stored as null without losing original_position`
+- `ingestIssueComments uses repo-wide since endpoint incrementally`
+
+**Implementation** (`src/github/ingest/reviews.ts`):
+- `ingestReviews(client, db, pr, opts): Promise<void>` — REST fallback when GraphQL nested-paginate needs it (`hasNextPage` on reviews connection).
+- `ingestReviewComments(client, db, repo, since, opts)` — uses `GET /repos/{owner}/{repo}/pulls/comments?since=...&sort=updated`.
+- `ingestIssueComments(client, db, repo, since, opts)` — uses `GET /repos/{owner}/{repo}/issues/comments?since=...`.
+
+### 8. Timeline events ingestion
+
+**Tests first** (`src/github/ingest/timeline.test.ts`):
+- `ingestTimeline stores events with polymorphic raw_json`
+- `events from multiple event types are all accepted (labeled, ready_for_review, review_dismissed, head_ref_force_pushed, connected, cross-referenced, …)`
+- `duplicate events across re-fetches are deduped by external_id (event+created_at+actor+sha hash for events without stable ids)`
+- `committed events extract commit sha into commit_sha column`
+
+**Implementation** (`src/github/ingest/timeline.ts`):
+- `ingestTimeline(client, db, {repo, issueOrPrNumber}): Promise<void>` — calls `GET /repos/{owner}/{repo}/issues/{number}/timeline` with paginator.
+- Stores each event polymorphically in `gh_timeline_events`.
+
+### 9. Commits ingestion
+
+**Tests first** (`src/github/ingest/commits.test.ts`):
+- `ingestDefaultBranchCommits uses /commits?sha=main&since=<watermark>`
+- `parents are stored in gh_commit_parents with ordinal preserved`
+- `commits with null author (no matching GitHub user) are stored with author_user_id=null but email preserved`
+- `stats (additions/deletions/total) require single-commit GET — batched as sub-query`
+
+**Implementation** (`src/github/ingest/commits.ts`):
+- `ingestDefaultBranchCommits(client, db, repo, since, opts): Promise<void>`
+- `ingestPrCommits(client, db, pr, opts): Promise<void>` — uses `/repos/{owner}/{repo}/pulls/{number}/commits` (capped at 250 per GitHub).
+- Stats fetching is opt-in via `opts.fetchStats` — expensive (one GET per commit).
+
+### 10. Workflow runs + check runs + deployments + statuses
+
+**Tests first** (`src/github/ingest/ci.test.ts`):
+- `ingestWorkflowRuns uses /actions/runs?created=>=<watermark>`
+- `ingestCheckRuns queries /commits/{sha}/check-runs for SHAs referenced by synced commits`
+- `ingestDeployments + ingestDeploymentStatuses both populated`
+- `statuses API populated for any SHA with check-runs (legacy coverage)`
+
+**Implementation** (`src/github/ingest/ci.ts`):
+- `ingestWorkflowRuns(client, db, repo, since, opts)`
+- `ingestCheckRuns(client, db, repo, shas: string[], opts)` — batched by SHA.
+- `ingestDeployments(client, db, repo, since, opts)` + `ingestDeploymentStatuses(client, db, deploymentIds, opts)`.
+- `ingestStatuses(client, db, repo, shas, opts)`.
+
+### 11. Sync orchestrator — GitHub only
+
+**Tests first** (`src/github/sync.test.ts`):
+- `syncGitHub drives all ingestors in the right order: repositories → PRs → reviews → review comments (since) → issue comments (since) → timeline per updated PR/issue → commits → workflow runs → check runs → deployments → statuses`
+- `progress.end is called for each ingestor`
+- `rate-limit watermarks captured before and after, logged at info`
+- `fullResync=true forces watermarks to reset`
+- `a single ingestor failing surfaces an error with context, does not corrupt other ingestors' watermarks`
+
+**Implementation** (`src/github/sync.ts`):
+- `syncGitHub(db, credentials, {repos, from, to, fullResync, progress}): Promise<{summary: SyncSummary}>`
+- Summary shape: `{ resourcesIngested: Record<string, number>; errors: SyncError[]; rateLimitAtStart; rateLimitAtEnd }`.
+
+### 12. CLI sync wiring — GitHub source handler
+
+**Tests first** (`src/cli/sync.test.ts`):
+- `sync --source github invokes syncGitHub with parsed args`
+- `sync --source github --repos owner/a,owner/b limits to those repos`
+- `sync --source github exits non-zero on ingestor failure`
+- `sync --source github prints a human-readable summary at the end`
+- `sync --source github respects --full-resync`
+
+**Implementation** (updates to `src/cli/sync.ts`):
+- Replace the stub's `// Real ingestion is added by plans 2 and 3` with a source dispatcher. For `--source github`, call `syncGitHub`. For `--source jira` or `all`, leave the respective stubs for plans 3 and 4 to fill.
+
+### 13. Bot / user-type population
+
+**Tests first** (`src/github/ingest/users.test.ts`):
+- `user with login ending in [bot] gets type='Bot' stored`
+- `user with type='User' stored as human`
+- `user upsert preserves existing name/email when re-synced with null values`
+
+**Implementation** — inlined in PR/review/commit ingestors; helper in `src/github/ingest/users.ts`:
+- `upsertUser(db, apiUser: Endpoints['GET /users/{username}']['response']['data'] | PartialUser): Promise<void>`
+
+### 14. MSW-based integration tests
+
+**Tests first** (`tests/integration/github.integration.test.ts`):
+- Full sync against a **mocked** GitHub API (MSW handlers) with:
+  - 1 repo
+  - 3 PRs (1 merged, 1 closed-unmerged, 1 open draft)
+  - Reviews + comments + timeline events for each
+  - 10 default-branch commits
+  - 2 workflow runs, 1 deployment, 1 check run, 1 status
+- Asserts SQLite row counts per table.
+- Asserts idempotency (run twice → same state).
+- Asserts `sync_watermarks` table populated.
+- Asserts ETag cache hits on second run (no duplicate data, rate-limit savings recorded in log).
+
+### 15. Fixtures + MSW handlers
+
+**Setup:** `tests/fixtures/github/*.json` — realistic response payloads per endpoint. MSW handlers in `tests/integration/github-msw.ts` serve them.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/github/client.test.ts`: ~4 tests
+- [ ] `src/github/validate.test.ts`: ~3 tests
+- [ ] `src/github/etag-cache.test.ts`: ~4 tests
+- [ ] `src/github/watermark.test.ts`: ~3 tests
+- [ ] `src/github/ingest/repositories.test.ts`: ~3 tests
+- [ ] `src/github/ingest/pull-requests.test.ts`: ~8 tests
+- [ ] `src/github/ingest/reviews.test.ts`: ~7 tests
+- [ ] `src/github/ingest/timeline.test.ts`: ~4 tests
+- [ ] `src/github/ingest/commits.test.ts`: ~4 tests
+- [ ] `src/github/ingest/ci.test.ts`: ~4 tests
+- [ ] `src/github/ingest/users.test.ts`: ~3 tests
+- [ ] `src/github/sync.test.ts`: ~5 tests
+- [ ] `src/cli/sync.test.ts`: ~5 tests (github only at this stage)
+
+### Integration tests
+- [ ] `tests/integration/github.integration.test.ts` — full MSW-based sync; ~6 assertion blocks.
+
+### Acceptance tests
+- [ ] `pnpm dev-metrics sync --source github --repos <real-repo>` against a small real repo populates every `gh_*` table. (Smoke test, not CI — documented in CONTRIBUTING.)
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `pnpm dev-metrics init` with a valid GitHub PAT prints the authenticated user's login and exits 0.
+2. `pnpm dev-metrics init` with an invalid token prints an actionable error with a link to the PAT regeneration page and exits non-zero.
+3. `pnpm dev-metrics sync --source github --repos owner/a --from 2026-01-01` populates `gh_repositories`, `gh_pull_requests`, `gh_reviews`, `gh_review_comments`, `gh_issue_comments`, `gh_commits`, `gh_timeline_events`, `gh_workflow_runs`, `gh_deployments`, `gh_deployment_statuses`, `gh_check_runs`, `gh_statuses` in the local DB.
+4. Re-running the same sync with no other changes upserts no new rows and completes in under 30 seconds for the test fixture (MSW-mocked).
+5. Running with `--full-resync` resets watermarks and re-ingests all data.
+6. On rate-limit (primary or secondary), the client logs a warning with `retryAfter` and resumes; never bypasses. Covered by Octokit throttling plugin behavior under test.
+7. Every row in every `gh_*` table has a non-null `raw_json` column.
+8. A second run that produces a 304 from GitHub logs `from_cache: true` in progress; row count in the affected table is unchanged from the first run.
+9. The `sync_watermarks` table contains rows for each (kind, repo) pair touched.
+10. `pnpm typecheck`, `pnpm lint`, `pnpm test` all pass.
+11. All new/modified code has corresponding tests.
+12. All documentation listed in "Documentation Impact" has been updated.
+
+**Partial-state criterion:**
+- After this plan merges but before plan 3, `sync --source github` works end-to-end. `sync --source jira` and `sync` (no source) continue to exit with the plan-1 stubs. Plan 4 unifies them.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/api-auth.md` | Create: GitHub PAT setup (fine-grained, required scopes: `repo` for private / `public_repo`, `read:org`, `read:user`), storage location, rotation, upgrade path to GitHub App. |
+| `docs/sync.md` | Create: GitHub-sync section covering watermark semantics, incremental vs full-resync, rate-limit behavior, ETag caching, expected sync duration for various repo counts. |
+| `docs/configuration.md` | Expand: `github` config section — `repos: [owner/repo]` list syntax and examples. |
+| `docs/architecture.md` | Expand: "GitHub ingestion" subsection — diagram of REST + GraphQL hybrid; reference to Timeline API for state reconstruction. |
+| `CHANGELOG.md` | Entry: `0.2.0 — GitHub ingestion`. |
+| `README.md` | Update quickstart to show working `sync --source github` example. |
+
+---
+
+## Out of Scope (this plan)
+
+- **Deferred to plan 3:** Jira client, Jira credential validation, any Jira ingestion.
+- **Deferred to plan 4:** Orchestration of both sources via bare `sync`, metrics engine, HTTP server, `serve` command.
+- **Deferred to plan 5:** React dashboard.
+- **Not addressed (GitHub-side choices worth naming explicitly as v2):**
+  - GitHub App auth (documented as upgrade path in `docs/api-auth.md` but not implemented).
+  - Webhook receiver.
+  - Graph-of-commits reconstruction beyond the parents table (e.g., reachability queries).
+  - Fetching commit stats (additions/deletions) for every commit by default — opt-in only due to rate-limit cost.
+- **Originally out of scope for the spec (repeated):** GitLab / Bitbucket / Azure DevOps; PagerDuty; Slack; Jira Server/DC; writes to GitHub; user-auth on the web UI.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [ ] AC #1
+- [ ] AC #2
+- [ ] AC #3
+- [ ] AC #4
+- [ ] AC #5
+- [ ] AC #6
+- [ ] AC #7
+- [ ] AC #8
+- [ ] AC #9
+- [ ] AC #10
+- [ ] AC #11
+- [ ] AC #12

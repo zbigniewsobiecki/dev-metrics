@@ -1,0 +1,299 @@
+---
+id: 005
+slug: jira-github-stitching
+plan: 2
+plan_slug: ingest-query
+level: plan
+parent_spec: docs/specs/005-jira-github-stitching.md
+depends_on: [1-foundation.md]
+status: done
+---
+
+# 005/2: Ingest wiring + query surfaces + maintenance
+
+> Part 2 of 3 in the 005-jira-github-stitching plan. See [parent spec](../../specs/005-jira-github-stitching.md).
+
+## Summary
+
+This is the user-visible bulk of the spec. Plan 1 produced dormant tables and a pure extractor; plan 2 connects them end-to-end and exposes the result through the CLI.
+
+On ingest, the extractor runs over every upserted PR (branch, title, body) and every upserted commit (message, optional footer) with the live Jira-project allowlist read from `jira_projects`. Links are persisted via idempotent upserts into the two junction tables. For each PR, the deterministic primary-heuristic picks one row to mark `isPrimary=1`.
+
+On query, two existing drill-through commands (`dev-metrics issue <key>`, `dev-metrics pr <id>`) get a new "links" section in both JSON and table output. A new top-level `dev-metrics links` command accepts `--issue` / `--pr` / `--min-confidence` and emits the standard envelope. A `dev-metrics maintenance relink` command rebuilds every link from `raw_json` without re-syncing. A companion `dev-metrics maintenance cleanup-orphan-links` handles the "project removed from config" case. A `dev-metrics links stats` subcommand produces aggregate counts (by confidence, by source, per-project, plus rejection diagnostics).
+
+After this plan merges, every spec AC except #11 (dev-status API corroborator) is fully live for end users. Plan 3 adds that opt-in channel.
+
+**Components delivered:**
+- `src/stitching/store.ts` — idempotent upsert + primary-selection persistence for both junction tables. Exposes `writeLinksForPr(...)`, `writeLinksForCommit(...)`, `rebuildAll(...)` helpers.
+- `src/stitching/store.test.ts` — upsert semantics, idempotency, primary flip when re-extracted.
+- `src/stitching/allowlist-loader.ts` — reads `jira_projects.key` into a `ReadonlySet<string>`; cached per-sync-run.
+- `src/stitching/allowlist-loader.test.ts`.
+- `src/github/ingest/pull-requests.ts` — call `extract(...)` + `writeLinksForPr(...)` after PR upsert.
+- `src/github/ingest/commits.ts` — call extractor + `writeLinksForCommit(...)` after commit upsert (default-branch walk).
+- `src/github/ingest/pr-commits.ts` — same, for the PR-commits backfill path.
+- `src/github/ingest/pull-requests.test.ts` / `commits.test.ts` / `pr-commits.test.ts` — extend existing tests with link-side assertions.
+- `src/cli/query/commands/links.ts` — new `dev-metrics links` command (get + stats subcommands).
+- `src/cli/query/commands/links.test.ts`.
+- `src/cli/query/commands/issue.ts` + `pr.ts` — extend rendering to include linked resources.
+- `src/cli/query/commands/issue.test.ts` / `pr.test.ts` — extend with link-rendering assertions.
+- `src/query/handlers.ts` — extend `loadIssueDetail` and `loadPullRequestDetail` to include link lists.
+- `src/cli/maintenance.ts` — `relink` and `cleanup-orphan-links` subcommands.
+- `src/cli/maintenance.test.ts` (or a new `relink.test.ts`) — integration test for full rebuild from `raw_json`.
+- `tests/integration/sync-linking.test.ts` — new end-to-end: seed repo + project, feed PR fixtures, run sync, assert both junction tables populated correctly.
+
+**Deferred to later plans in this spec:**
+- Opt-in Atlassian dev-status API corroborator — **plan 3**.
+
+---
+
+## Spec ACs satisfied by this plan
+
+- **AC #1** — Valid keys produce links — **full** (ingest wires plan 1's extractor and writes rows).
+- **AC #5** — Multi-key many-to-many — **full** (ingest writes every extractor output).
+- **AC #6** — Primary heuristic deterministic — **full** (ingest persists `isPrimary=1` on the heuristic's pick; idempotent on re-run).
+- **AC #7** — Idempotent re-extraction — **full** (upserts keyed on `(issue_key, target, source)`; primary flip is atomic per PR).
+- **AC #8** — `dev-metrics issue <key>` shows linked PRs/commits with source+confidence+context — **full**.
+- **AC #9** — `dev-metrics pr <id>` shows linked issues; primary marked — **full**.
+- **AC #10** — `dev-metrics links --issue/--pr --min-confidence` — **full** (new CLI command).
+- **AC #12** — `dev-metrics maintenance relink` — **full**.
+- **AC #13** — Debug rejection diagnostics — **full** (CLI `links stats` surfaces rejection counts; `--debug-rejections` flag on `relink` dumps per-match rejection reasons).
+- **AC #14** — Adding a Jira project retroactively links — **full** (ingest reads allowlist live from `jira_projects`; `relink` covers historical data).
+- **AC #15** — Removing a Jira project requires explicit cleanup — **full** (`maintenance cleanup-orphan-links` command with dry-run preview).
+- **AC #16** — Aggregate link stats query command — **full** (`dev-metrics links stats`).
+- **AC #17** — No per-engineer ranking surfaces — **full** (denylist test in the CLI register extended; no engineer verbs added).
+
+---
+
+## Depends On
+
+- **Plan 005/1 (foundation)** — provides the junction table schema + pure extractor library + primary-heuristic. This plan is plumbing on top of those pieces.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Allowlist loader
+
+**Tests first** (`src/stitching/allowlist-loader.test.ts`):
+
+- `loads project keys from jira_projects` — seed `jira_projects` with `[{key:'ACME'}, {key:'ABC'}]`; assert loader returns `Set(['ACME','ABC'])`.
+- `returns empty set when no projects synced` — empty table → empty set; extractor will reject everything.
+- `results are cached within one call site` — same db handle, two calls, assert only one SELECT runs (spy on drizzle or count via a query hook).
+
+**Implementation** (`src/stitching/allowlist-loader.ts`):
+
+- Export `loadAllowlist(db: Db): Promise<ReadonlySet<string>>` — selects `key` from `jira_projects`, wraps in `Set`.
+- Caching is request-scoped; callers that want a stable snapshot during a long sync pass the resolved set through.
+
+### 2. Store (idempotent upserts + primary persistence)
+
+**Tests first** (`src/stitching/store.test.ts`):
+
+- `writeLinksForPr inserts new rows` — fresh DB, one extractor result with 2 links, assert 2 rows in `jira_issue_pr_links` with correct columns.
+- `writeLinksForPr is idempotent on repeat` — call twice with the same input, assert still 2 rows (PK conflict → upsert updates `contextSnippet` + `extractedAt`).
+- `writeLinksForPr sets isPrimary=1 on exactly one row` — 3 links for the same PR, heuristic picks one → that row has `isPrimary=1`, others have `isPrimary=0`.
+- `writeLinksForPr flips isPrimary when extraction changes` — first call picks `A-1` as primary; second call (new extractor input) picks `A-2`; assert row for `A-1` flipped to 0 and `A-2` flipped to 1.
+- `writeLinksForPr removes stale links for the same PR` — first call writes links to `{A-1,A-2}`; second call writes only `{A-1}`; assert `A-2` rows are deleted. (Deletion scoped to rows whose `(pr_id, source)` pairs were not re-emitted — don't touch rows produced by `source='dev_status_api'` which plan 3 owns.)
+- `writeLinksForCommit inserts with `(issue_key, commit_sha, source)` PK` — analogous idempotency test.
+- `writeLinksForCommit does not flip any "primary"` — commits have no primary concept.
+
+**Implementation** (`src/stitching/store.ts`):
+
+- Export `writeLinksForPr(db, prId, result, { now })`.
+  - Runs in a single transaction.
+  - Computes the primary via `pickPrimary(result.links)`.
+  - Deletes existing rows for `(prId, source ∈ result-source-set)` where `issueKey` not in new set. Leave `source='dev_status_api'` rows alone.
+  - Upserts all new links with `onConflictDoUpdate` on the PK `(issue_key, pr_id, source)` updating `confidence`, `contextSnippet`, `isPrimary`, `extractedAt`.
+  - Flips `isPrimary`: sets it to 1 on the primary winner's row, 0 on all other rows for this `prId`.
+- Export `writeLinksForCommit(db, commitSha, result, { now })` — simpler, no primary tracking.
+- Export `rebuildAllPrLinks(db, { onProgress? })` and `rebuildAllCommitLinks(db, { onProgress? })` — iterate `gh_pull_requests` / `gh_commits` with their `raw_json`, re-run extractor, call the writers.
+- Export `cleanupOrphanLinks(db, { dryRun }): { prLinksDeleted, commitLinksDeleted, orphanProjectKeys }` — deletes links whose `issueKey` prefix is not in the current `jira_projects`. Dry-run returns counts without deleting.
+
+### 3. Ingest wiring — PRs
+
+**Tests first** — extend `src/github/ingest/pull-requests.test.ts`:
+
+- `extracts and persists links after PR upsert` — fake PR with `head.ref='feature/ACME-1-foo'` and title `'[ACME-2] bar'`, allowlist `{ACME}`; assert 2 rows in `jira_issue_pr_links` with sources `'branch'` and `'title'`; assert primary is `ACME-1` (branch wins over title).
+- `ignores tokens not in allowlist` — PR with `head.ref='feat/UTF-8-fix'`; allowlist `{ACME}`; assert zero link rows.
+- `re-ingesting same PR does not duplicate rows` — run ingest twice; assert row count stable.
+- `rejects keys inside PR body code fences` — body contains `` ```\nACME-5\n``` ``; allowlist `{ACME}`; no link for ACME-5 (unless another signal in branch/title has it).
+
+**Implementation** (`src/github/ingest/pull-requests.ts`):
+
+- Inject an allowlist parameter into the ingest function's options (loaded once at the top of `syncGithub` and passed down).
+- After the PR upsert completes, call `extract` three times (once for each signal: branch, title, body), collect results, merge into a single `ExtractorResult`, then call `writeLinksForPr`.
+- Pass `extractedAt = new Date().toISOString()`.
+
+### 4. Ingest wiring — commits (default branch + PR-commits)
+
+**Tests first** — extend `src/github/ingest/commits.test.ts` and `src/github/ingest/pr-commits.test.ts`:
+
+- `extracts keys from commit messages on default-branch walk` — commit message `'feat(ACME-5): implement x'`; expect one row in `jira_issue_commit_links` with `source='commit_msg'`.
+- `trailer-style footer detected with commit_footer source` — message `'feat: impl\n\nDetails here.\n\nRefs: ACME-9'`; expect row with `source='commit_footer'`.
+- `re-ingesting same commit does not duplicate links` — run ingest twice; stable.
+- `PR-commits path persists links for squash-merged commits too` — analogous test in `pr-commits.test.ts`.
+
+**Implementation** (`src/github/ingest/commits.ts`, `src/github/ingest/pr-commits.ts`):
+
+- After the commit upsert, call `extract({source:'commit_msg', text:message, allowlist, isCommitBody:true})`.
+- Call `writeLinksForCommit`.
+
+### 5. Drill-through extension (`query/handlers.ts` + CLI commands)
+
+**Tests first** — extend `src/cli/query/commands/issue.test.ts` and `pr.test.ts`:
+
+- `issue command JSON includes links.prs and links.commits arrays` — seed DB with ACME-1 issue, a PR and a commit linked to it, assert JSON shape has `links: { prs: [{prId, source, confidence, contextSnippet, isPrimary}], commits: [...] }`.
+- `issue command table output renders a "linked PRs" section` — assert on stdout captured lines.
+- `pr command JSON includes links.issues array with primary marker` — seed with a PR linked to ACME-1 (primary) and ACME-2; assert `links.issues = [{issueKey:'ACME-1', isPrimary:true, source:'branch', ...}, {issueKey:'ACME-2', isPrimary:false, ...}]`.
+- `pr command table output marks the primary issue` — string match on `'ACME-1 (primary)'` or equivalent.
+
+**Implementation**:
+
+- `src/query/handlers.ts`: add `loadPrLinksForIssue(db, issueKey)` and `loadIssueLinksForPr(db, prId)` query helpers; extend `loadIssueDetail` and `loadPullRequestDetail` return shapes with a `links` field.
+- `src/cli/query/commands/issue.ts`: render a "Linked PRs" and "Linked commits" section in the keyValue table; in JSON, the handler shape is already extended.
+- `src/cli/query/commands/pr.ts`: render a "Linked issues" section with primary indicator.
+
+### 6. New `dev-metrics links` command
+
+**Tests first** (`src/cli/query/commands/links.test.ts`):
+
+- `links --issue ACME-1 emits envelope with prs + commits arrays` — assert standard envelope shape (`data`, `meta`).
+- `links --pr 42 emits envelope with issues array` — symmetric.
+- `--min-confidence medium filters out weak links` — seed one strong + one weak link; assert only the strong survives with default; both with `--min-confidence weak`.
+- `rejects invalid confidence value` — `--min-confidence bogus` → exit code 2 via `UsageError`.
+- `links stats emits aggregate envelope` — seed known distribution of links + rejection counts; assert data rows match.
+- `mutually exclusive flags` — passing both `--issue` and `--pr` → `UsageError`.
+
+**Implementation** (`src/cli/query/commands/links.ts`):
+
+- Register two subcommands under `links`: `get` (default when `--issue` or `--pr` passed) and `stats`.
+- `get` handler reads from `loadPrLinksForIssue` / `loadIssueLinksForPr` and applies `--min-confidence` filter.
+- `stats` handler runs aggregate queries: count by `confidence`, count by `source`, count per-`issueKey`-prefix, and — for rejection counts — calls the extractor over stored `raw_json` to produce a fresh summary (keeps debug surfaces honest without a separate rejection-log table). Stats runs in read-only mode; never writes.
+
+### 7. Maintenance commands
+
+**Tests first** (extend `src/cli/maintenance.test.ts` or add `src/cli/relink.test.ts`):
+
+- `relink --dry-run reports counts without writing` — seed DB with PRs/commits containing keys; delete existing link rows; `relink --dry-run` reports non-zero counts; assert link tables still empty.
+- `relink performs full rebuild` — same seed; `relink` (no dry-run); assert link tables populated to expected counts.
+- `relink twice is idempotent` — row count stable.
+- `relink --debug-rejections outputs structured rejections` — fixture with one allowlist-miss, one code-block exclusion; assert stderr includes both rejection reasons.
+- `cleanup-orphan-links deletes links whose project is no longer synced` — seed `ACME` + `ABC` links; remove `ABC` from `jira_projects`; run cleanup; `ABC` rows gone, `ACME` rows intact.
+- `cleanup-orphan-links --dry-run preview` — reports counts, no deletion.
+
+**Implementation** (`src/cli/maintenance.ts`):
+
+- Add `runRelink({db, dryRun, debugRejections})` using `rebuildAllPrLinks` + `rebuildAllCommitLinks` from `store.ts`.
+- Add `runCleanupOrphanLinks({db, dryRun})` using `cleanupOrphanLinks`.
+- Wire both into the commander subcommand tree: `dev-metrics maintenance relink [--dry-run] [--debug-rejections]` and `dev-metrics maintenance cleanup-orphan-links [--dry-run]`.
+
+### 8. Anti-pattern denylist extension
+
+**Tests first** — extend `src/cli/query/register.test.ts` (existing):
+
+- `denylist still rejects engineer-ranking verbs after links command added` — assert no subcommand of `links` matches the denylist (`leaderboard`, `rank`, `ranking`, etc.).
+- `links stats does not expose per-author grouping` — negative assertion: the stats output schema has no `author` / `engineer` / `user` grouping key.
+
+**Implementation**: no new code needed. Extend the existing denylist test to walk the `links` subcommand tree.
+
+### 9. Integration test: full sync path
+
+**Tests first** (`tests/integration/sync-linking.test.ts`):
+
+- Seed `jira_projects` with one project, seed two repos, feed a set of PR fixtures via fake-client (3 PRs: one with branch-only key, one with title-only key, one with body + commit key in both body-code-fence and commit message). Run `syncGithub`. Assert final state of `jira_issue_pr_links` and `jira_issue_commit_links` matches the deterministic expectation computed from the fixtures via plan 1's extractor.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/stitching/allowlist-loader.test.ts` — 3 cases.
+- [ ] `src/stitching/store.test.ts` — 7 cases (upsert, idempotency, primary flip, stale-delete, commit-upsert).
+- [ ] `src/cli/query/commands/links.test.ts` — 6 cases (get-by-issue, get-by-pr, min-confidence filter, validation, stats, exclusivity).
+- [ ] `src/cli/query/commands/issue.test.ts` — extend with 2 cases (JSON + table).
+- [ ] `src/cli/query/commands/pr.test.ts` — extend with 2 cases (JSON + table + primary).
+- [ ] `src/github/ingest/pull-requests.test.ts` — extend with 4 cases.
+- [ ] `src/github/ingest/commits.test.ts` — extend with 3 cases.
+- [ ] `src/github/ingest/pr-commits.test.ts` — extend with 1 case.
+- [ ] `src/cli/maintenance.test.ts` — extend with 6 cases (`relink` + `cleanup-orphan-links` + dry-run + debug).
+- [ ] `src/cli/query/register.test.ts` — extend denylist walk over `links` subtree.
+
+### Integration tests
+- [ ] `tests/integration/sync-linking.test.ts` — end-to-end: seed → sync → assert junction-table contents match extractor expectations.
+
+### Acceptance tests
+- [ ] AC #1 — integration test covers the full ingest → link persistence flow.
+- [ ] AC #5 — multi-issue PR fixture in the integration test.
+- [ ] AC #6 — integration test asserts the primary row is the expected one.
+- [ ] AC #7 — idempotency assertions in store tests and integration test (run sync twice, row count stable).
+- [ ] AC #8 — issue-command JSON + table tests.
+- [ ] AC #9 — pr-command JSON + table tests with primary assertion.
+- [ ] AC #10 — links-command tests covering both drill directions + min-confidence.
+- [ ] AC #12 — maintenance relink test.
+- [ ] AC #13 — `--debug-rejections` test + `links stats` rejection-count test.
+- [ ] AC #14 — add-project test: integration test re-runs sync after inserting a new project row; asserts retroactive link coverage.
+- [ ] AC #15 — cleanup-orphan-links test with dry-run preview.
+- [ ] AC #16 — `links stats` envelope test.
+- [ ] AC #17 — denylist-walk test extended over new subtree.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. After `pnpm dev-metrics sync` completes on a seeded fixture DB, `jira_issue_pr_links` and `jira_issue_commit_links` are populated to the expected contents derived from the fixture's raw text + plan 1's extractor.
+2. Running `pnpm dev-metrics sync` twice in a row produces byte-identical link-table contents (row-for-row); no duplicate rows, no `isPrimary` flapping.
+3. `pnpm dev-metrics issue ACME-<key>` on a seeded DB renders a `Linked PRs` and `Linked commits` section in table mode, and a `links` key in JSON mode.
+4. `pnpm dev-metrics pr <id>` renders a `Linked issues` section with the primary row marked.
+5. `pnpm dev-metrics links --issue ACME-<key>` and `--pr <id>` emit the standard query envelope; `--min-confidence {strong|medium|weak}` is honoured; default is `medium`.
+6. `pnpm dev-metrics links stats` emits an aggregate envelope with counts by confidence, by source, and per-project; rejection counts are present and internally consistent.
+7. `pnpm dev-metrics maintenance relink` rebuilds every link from stored `raw_json` without contacting GitHub or Jira; subsequent sync does not duplicate or change links (idempotent).
+8. `pnpm dev-metrics maintenance cleanup-orphan-links --dry-run` reports counts; without `--dry-run` it deletes only the orphan rows and nothing else.
+9. The anti-pattern denylist test (`src/cli/query/register.test.ts`) continues to pass and covers every new subcommand.
+10. All new/modified code has corresponding tests.
+11. `pnpm tsc --noEmit` passes.
+12. `pnpm vitest run` passes.
+13. `pnpm biome check` passes.
+14. All documentation listed in this plan's Documentation Impact has been updated.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `README.md` | Add a "Linked work" section describing: what gets linked, the confidence tiers, how to query (`dev-metrics links --issue/--pr`, `links stats`), and how to rebuild (`maintenance relink`). Include one worked example. |
+| `docs/sync.md` | Document the link-extraction step at sync time: allowlist source, signal sources, what the extractor does on each upsert, idempotency guarantees. Describe `maintenance relink` and `cleanup-orphan-links` as escape hatches. |
+| `docs/anti-patterns.md` | Append a dated audit-log entry: "2026-MM-DD — spec 005/2 (ingest-query): link surfaces shipped with zero per-engineer verbs; `register.test.ts` denylist walk extended over new `links` subtree." |
+| `CHANGELOG.md` | Entry for plan 005/2 covering: ingest wiring, `dev-metrics links` command, drill-through updates, `maintenance relink`, `maintenance cleanup-orphan-links`, `links stats`. |
+
+---
+
+## Out of Scope (this plan)
+
+- Opt-in Atlassian dev-status API corroborator — **plan 3**.
+- Web UI consumption of links (issue page, PR page, dashboard link-count stat) — **future spec**.
+- DORA / PR-cycle / flow metric rewrites that consume the link tables — **future spec**.
+- Non-Jira tracker sources (Linear, Shortcut, GitHub Issues) — **out of spec**.
+- Webhook-driven live linking — **out of spec**.
+- Smart-Commits write-back (posting comments / transitions / worklogs to Jira) — **out of spec**.
+- Bi-directional write-back to Atlassian dev-status — **out of spec**.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 — ingest populates link tables on fixture sync
+- [x] AC #2 — sync is idempotent across repeats
+- [x] AC #3 — issue drill-through shows links
+- [x] AC #4 — pr drill-through shows links + primary
+- [x] AC #5 — `links` command honours min-confidence
+- [x] AC #6 — `links stats` aggregate envelope
+- [x] AC #7 — `maintenance relink` rebuilds deterministically
+- [x] AC #8 — `cleanup-orphan-links` scoped deletion
+- [x] AC #9 — denylist walk extended
+- [x] AC #10 — tests exist for every new/modified unit
+- [x] AC #11 — typecheck clean
+- [x] AC #12 — full test suite green
+- [x] AC #13 — lint clean
+- [x] AC #14 — docs updated

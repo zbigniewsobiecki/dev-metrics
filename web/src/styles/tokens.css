@@ -1,0 +1,160 @@
+/*
+ * Semantic design tokens — OKLCH palette for light + dark themes.
+ *
+ * Load order (before any component CSS):
+ *   1. This file defines :root light defaults.
+ *   2. @media (prefers-color-scheme: dark) overrides for users who haven't
+ *      explicitly chosen a theme — catches the render window before the
+ *      FOUC-prevention bootstrap sets [data-theme].
+ *   3. [data-theme="dark"] overrides for explicit dark choice.
+ *   4. [data-theme="light"] overrides for explicit light choice (same as
+ *      :root but present for specificity when theme is toggled at runtime).
+ *
+ * OKLCH rationale: perceptually uniform. Flipping a theme keeps tonal balance
+ * because chroma and lightness are decoupled from the sRGB gamma ramp.
+ */
+
+:root {
+  /* Surfaces — editorial near-whites with imperceptible cool cast. */
+  --color-surface: oklch(0.99 0.002 260);
+  --color-surface-raised: oklch(0.98 0.004 260);
+  --color-surface-sunken: oklch(0.965 0.006 260);
+
+  /* Text — dark blue-grays for warmth without bluish coldness. */
+  --color-text: oklch(0.2 0.015 260);
+  --color-text-muted: oklch(0.45 0.015 260);
+  --color-text-subtle: oklch(0.6 0.012 260);
+
+  /* Brand — calm blue, matches legacy --accent tonal family. */
+  --color-brand: oklch(0.58 0.18 258);
+  --color-brand-subtle: oklch(0.94 0.04 258);
+
+  /* Status — editorial teal / amber / red-orange, not Grafana-saturated. */
+  --color-good: oklch(0.62 0.13 160);
+  --color-warn: oklch(0.7 0.15 70);
+  --color-warn-surface: oklch(0.96 0.05 70);
+  --color-bad: oklch(0.58 0.2 25);
+  --color-bad-surface: oklch(0.96 0.05 25);
+
+  /* Borders — low-chroma grays tuned against surface. */
+  --color-border: oklch(0.9 0.005 260);
+  --color-border-strong: oklch(0.82 0.008 260);
+
+  /* Interaction — focus ring uses brand hue. */
+  --color-focus: oklch(0.58 0.18 258);
+
+  /* Overlay — scrim for modals / popovers over content. */
+  --color-overlay: oklch(0 0 0 / 0.5);
+
+  /* Chart palette — 6 perceptually-balanced hues at fixed L/C for light. */
+  --chart-1: oklch(0.58 0.2 258);
+  --chart-2: oklch(0.62 0.2 30);
+  --chart-3: oklch(0.7 0.17 85);
+  --chart-4: oklch(0.62 0.16 155);
+  --chart-5: oklch(0.58 0.22 310);
+  --chart-6: oklch(0.62 0.2 0);
+}
+
+/* Dark defaults when the user has not explicitly picked a theme. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --color-surface: oklch(0.185 0.01 260);
+    --color-surface-raised: oklch(0.22 0.012 260);
+    --color-surface-sunken: oklch(0.14 0.008 260);
+
+    --color-text: oklch(0.93 0.005 260);
+    --color-text-muted: oklch(0.65 0.012 260);
+    --color-text-subtle: oklch(0.5 0.012 260);
+
+    --color-brand: oklch(0.72 0.16 258);
+    --color-brand-subtle: oklch(0.28 0.08 258);
+
+    --color-good: oklch(0.75 0.14 160);
+    --color-warn: oklch(0.78 0.15 70);
+    --color-warn-surface: oklch(0.28 0.08 70);
+    --color-bad: oklch(0.68 0.18 25);
+    --color-bad-surface: oklch(0.28 0.08 25);
+
+    --color-border: oklch(0.29 0.01 260);
+    --color-border-strong: oklch(0.38 0.012 260);
+
+    --color-focus: oklch(0.72 0.16 258);
+
+    --color-overlay: oklch(0 0 0 / 0.7);
+
+    --chart-1: oklch(0.72 0.18 258);
+    --chart-2: oklch(0.76 0.16 30);
+    --chart-3: oklch(0.82 0.14 85);
+    --chart-4: oklch(0.78 0.14 155);
+    --chart-5: oklch(0.72 0.18 310);
+    --chart-6: oklch(0.74 0.18 0);
+  }
+}
+
+/* Explicit dark — user-chosen or bootstrap-resolved. Same values, different selector. */
+[data-theme="dark"] {
+  --color-surface: oklch(0.185 0.01 260);
+  --color-surface-raised: oklch(0.22 0.012 260);
+  --color-surface-sunken: oklch(0.14 0.008 260);
+
+  --color-text: oklch(0.93 0.005 260);
+  --color-text-muted: oklch(0.65 0.012 260);
+  --color-text-subtle: oklch(0.5 0.012 260);
+
+  --color-brand: oklch(0.72 0.16 258);
+  --color-brand-subtle: oklch(0.28 0.08 258);
+
+  --color-good: oklch(0.75 0.14 160);
+  --color-warn: oklch(0.78 0.15 70);
+  --color-warn-surface: oklch(0.28 0.08 70);
+  --color-bad: oklch(0.68 0.18 25);
+  --color-bad-surface: oklch(0.28 0.08 25);
+
+  --color-border: oklch(0.29 0.01 260);
+  --color-border-strong: oklch(0.38 0.012 260);
+
+  --color-focus: oklch(0.72 0.16 258);
+
+  --color-overlay: oklch(0 0 0 / 0.7);
+
+  --chart-1: oklch(0.72 0.18 258);
+  --chart-2: oklch(0.76 0.16 30);
+  --chart-3: oklch(0.82 0.14 85);
+  --chart-4: oklch(0.78 0.14 155);
+  --chart-5: oklch(0.72 0.18 310);
+  --chart-6: oklch(0.74 0.18 0);
+}
+
+/* Explicit light override — used when user-toggles away from dark. */
+[data-theme="light"] {
+  --color-surface: oklch(0.99 0.002 260);
+  --color-surface-raised: oklch(0.98 0.004 260);
+  --color-surface-sunken: oklch(0.965 0.006 260);
+
+  --color-text: oklch(0.2 0.015 260);
+  --color-text-muted: oklch(0.45 0.015 260);
+  --color-text-subtle: oklch(0.6 0.012 260);
+
+  --color-brand: oklch(0.58 0.18 258);
+  --color-brand-subtle: oklch(0.94 0.04 258);
+
+  --color-good: oklch(0.62 0.13 160);
+  --color-warn: oklch(0.7 0.15 70);
+  --color-warn-surface: oklch(0.96 0.05 70);
+  --color-bad: oklch(0.58 0.2 25);
+  --color-bad-surface: oklch(0.96 0.05 25);
+
+  --color-border: oklch(0.9 0.005 260);
+  --color-border-strong: oklch(0.82 0.008 260);
+
+  --color-focus: oklch(0.58 0.18 258);
+
+  --color-overlay: oklch(0 0 0 / 0.5);
+
+  --chart-1: oklch(0.58 0.2 258);
+  --chart-2: oklch(0.62 0.2 30);
+  --chart-3: oklch(0.7 0.17 85);
+  --chart-4: oklch(0.62 0.16 155);
+  --chart-5: oklch(0.58 0.22 310);
+  --chart-6: oklch(0.62 0.2 0);
+}

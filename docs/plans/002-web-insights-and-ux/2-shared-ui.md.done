@@ -1,0 +1,270 @@
+---
+id: 002
+slug: web-insights-and-ux
+plan: 2
+plan_slug: shared-ui
+level: plan
+parent_spec: docs/specs/002-web-insights-and-ux.md
+depends_on: [1-backend.md]
+status: done
+---
+
+# 002/2: Shared UI components — boxplot, badges, sparkline, scope header, empty-state, cross-cutting bar→boxplot swap
+
+> Part 2 of 3 in the 002-web-insights-and-ux plan. See [parent spec](../../specs/002-web-insights-and-ux.md).
+
+## Summary
+
+Adds the shared UI building blocks every other view depends on: `Boxplot`, `NBadge` (sample-size), `SpaceBadge` (SPACE dimensions), `TrendSparkline`, `ScopeSummaryHeader`, `EmptyState`. Updates the existing `MetricCard` to host the badges and the trend sparkline slot. Replaces every existing use of `DistributionBar` with `Boxplot` (cross-cutting refactor — Spec AC #11) and deletes `DistributionBar`. Wires `ScopeSummaryHeader` into the app shell below the filter controls (Spec AC #13).
+
+This is the "visible upgrade with no new pages" plan. After it lands, every existing page renders boxplots instead of bars, every distributional metric card carries an n-badge and SPACE-dimension badges, and the scope-summary header is live below the filter bar. Empty-state messages are wired into the existing pages where the data can return zero. Trend sparklines are wired into every distributional metric card already in scope per Spec AC #1.
+
+**Components delivered:**
+- New components in `web/src/components/`: `Boxplot.tsx`, `NBadge.tsx`, `SpaceBadge.tsx`, `TrendSparkline.tsx`, `ScopeSummaryHeader.tsx`, `EmptyState.tsx`
+- New util: `web/src/util/formatDuration.ts` — adaptive seconds→minutes→hours→days per axis tick
+- Updated `web/src/components/MetricCard.tsx` — host NBadge + SpaceBadge + TrendSparkline slot
+- Updated `web/src/App.tsx` — render `<ScopeSummaryHeader />` below `<FilterBar />`
+- Replace `DistributionBar` usage with `Boxplot` everywhere; delete `web/src/components/DistributionBar.tsx`
+- Wire empty-state pattern into the existing pages (Overview, PR Cycle, Flow, Review Health, Quality)
+- Wire trend sparkline into every existing distributional metric card on Overview / PR Cycle / Flow / Review Health
+- New section in `docs/anti-patterns.md` on "honest small-sample reporting"
+- CHANGELOG entry for plan 2
+
+**Deferred to later plans in this spec:**
+- New pages (Pipelines, Sprints) — plan 3
+- Page enhancements (CFD on Flow, status-hops on Outliers, review iterations on Review Health, force-push on PR Cycle) — plan 3
+- Drill-through link wiring on each page — plan 3
+- The full anti-pattern audit — plan 3
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC #1 (sparklines) — **partial**: sparkline component + per-card wiring on existing pages (PR Cycle pickup/review/merge/coding, DORA LT/MTTR, Flow throughput, Review Health depth). New-page sparklines (CI pass rate, cycle-by-type, sprint say-do trend) wire in plan 3.
+- Spec AC #10 (n-badge) — **full**: component + wired on every distributional MetricCard.
+- Spec AC #11 (boxplot replace) — **full**: Boxplot component + cross-cutting swap + DistributionBar deletion.
+- Spec AC #12 (drill-through) — **partial**: defines the link-wrapping convention used by plan 3; no new page-level row links yet.
+- Spec AC #13 (scope-summary) — **full**: ScopeSummaryHeader fetches `/api/scope-summary` and renders below the filter controls.
+- Spec AC #14 (SPACE badges) — **full** (assuming plan 1 has shipped the registry field): SpaceBadge component + MetricCard integration reads `meta.space`.
+- Spec AC #15 (empty-state messages) — **partial**: EmptyState component + wired on existing pages where data can be zero. New-page empty-states (Pipelines, Sprints) wire in plan 3.
+
+---
+
+## Depends On
+
+- Plan 1 (`backend`) — provides `meta.space` on every metric envelope (used by `SpaceBadge`), the trend API endpoint (used by `TrendSparkline`), and the `/api/scope-summary` route (used by `ScopeSummaryHeader`).
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Boxplot component
+
+**Tests first** (`web/src/components/Boxplot.test.tsx`):
+- `renders min/median/P75/P85/P95/max ticks at correct horizontal positions for a sample distribution`.
+- `emphasises median and P85 with distinct visual treatment` (assert classnames or aria attributes).
+- `gracefully renders when n=0 (renders nothing or an explicit “n=0” marker)`.
+- `axis ticks use adaptive units` (with `formatDuration` mock) — values spanning seconds → days produce mixed unit labels per tick.
+
+**Implementation** (`web/src/components/Boxplot.tsx`):
+- Props: `dist: Distribution`, `unit: 'seconds' | 'count' | 'ratio' | 'percent' | 'score'`, `compact?: boolean`.
+- Renders via Recharts `<ComposedChart>` (no new dep): a horizontal whisker (min→max) plus a box (P75→P95), with median (P50) and P85 emphasised. Adaptive tick formatting via `formatDuration`.
+- ~80 lines.
+
+### 2. NBadge component (sample size)
+
+**Tests first** (`web/src/components/NBadge.test.tsx`):
+- `n < 30 renders red variant`.
+- `30 ≤ n < 100 renders amber variant`.
+- `n ≥ 100 renders green variant`.
+- `hover renders link to docs/anti-patterns.md#honest-small-sample-reporting`.
+
+**Implementation** (`web/src/components/NBadge.tsx`):
+- Props: `n: number`.
+- Three colour variants via classnames in `web/src/index.css` (extend existing tokens).
+- Hover-help via `<abbr title>` or a tiny tooltip component.
+
+### 3. SpaceBadge component
+
+**Tests first** (`web/src/components/SpaceBadge.test.tsx`):
+- `renders one letter per dimension provided`.
+- `hover reveals dimension's full name and one-sentence definition`.
+- `unknown letter renders nothing` (defensive — should not throw).
+
+**Implementation** (`web/src/components/SpaceBadge.tsx`):
+- Props: `dimensions: SpaceDimension[]` (the type re-exported from the API client).
+- Internal mapping `S → 'Satisfaction', P → 'Performance', A → 'Activity', C → 'Communication', E → 'Efficiency'` plus a one-sentence definition for each.
+
+### 4. TrendSparkline component
+
+**Tests first** (`web/src/components/TrendSparkline.test.tsx`):
+- `renders a Recharts <LineChart> with the supplied series`.
+- `nulls in the series render as gaps, not zeros`.
+- `axis labels are minimal (sparkline mode)`.
+- `clicking the sparkline opens a tooltip with the percentile value at that week`.
+
+**Implementation** (`web/src/components/TrendSparkline.tsx`):
+- Props: `metricId: string`, `percentile?: 'p50'|'p75'|'p85'|'p95'`, `weeks?: number` (default 12), `unit: ...` (for tooltip formatting).
+- Uses `useQuery` against `GET /api/metrics/trend?metric=<id>&weeks=12&percentile=p50`.
+- Renders a 60×24 `<LineChart>` inline.
+
+### 5. ScopeSummaryHeader component
+
+**Tests first** (`web/src/components/ScopeSummaryHeader.test.tsx`):
+- `fetches /api/scope-summary and renders prCount, issueCount, workflowRunCount, window, repo count, jira project count, team filter`.
+- `re-fetches when active filters change`.
+- `renders “no team filter” when team is null/empty`.
+
+**Implementation** (`web/src/components/ScopeSummaryHeader.tsx`):
+- Uses `useFilters` + `useQuery` against `/api/scope-summary`.
+- Renders a one-line summary string per the spec example.
+
+### 6. EmptyState component
+
+**Tests first** (`web/src/components/EmptyState.test.tsx`):
+- `renders headline + reason + docs link`.
+- `optional CTA button when supplied`.
+- `defaults icon when omitted`.
+
+**Implementation** (`web/src/components/EmptyState.tsx`):
+- Props: `headline: string`, `reason: string`, `docsHref?: string`, `cta?: { label: string; onClick(): void }`.
+- ~40 lines.
+
+### 7. formatDuration util
+
+**Tests first** (`web/src/util/formatDuration.test.ts`):
+- `seconds → "Xs"`, `minutes → "Xm"`, `hours → "X.Yh"`, `days → "X.Yd"`.
+- `null returns "—"`.
+- `respects per-tick magnitude (e.g., axis spans 30s..6d → ticks come back mixed)`.
+
+**Implementation** (`web/src/util/formatDuration.ts`):
+- `export function formatDuration(seconds: number | null): string`.
+- Replaces the current per-chart formatter with a per-value one.
+
+### 8. MetricCard host integration
+
+**Tests first** (`web/src/components/MetricCard.test.tsx` — new):
+- `when meta.sampleN is provided, renders NBadge with that n`.
+- `when meta.space is provided, renders SpaceBadge`.
+- `when trendMetricId prop is supplied, renders TrendSparkline beside the title`.
+- `when children render an EmptyState, the meta envelope still renders` (the badges accompany even an empty body).
+
+**Implementation** (`web/src/components/MetricCard.tsx`):
+- Add slots / props: `trendMetricId?: string`, `trendPercentile?`, `trendUnit?`.
+- Read `meta.sampleN` and `meta.space` (added to `MetricCardMeta` interface) and render badges.
+
+### 9. App shell — ScopeSummaryHeader wiring
+
+**Tests first** (`web/src/App.test.tsx` — extend existing):
+- `ScopeSummaryHeader renders below FilterBar when health.ready=true`.
+
+**Implementation** (`web/src/App.tsx`):
+- Insert `<ScopeSummaryHeader />` between `<FilterBar />` and `<Routes />`.
+
+### 10. Cross-cutting bar→boxplot swap + per-card sparkline + per-card empty-state
+
+**Tests first**:
+- For each existing page test (`Overview.test.tsx`, `PrCycle.test.tsx`, `Flow.test.tsx`, `ReviewHealth.test.tsx`, `Quality.test.tsx` — create where missing): assert no `DistributionBar` is rendered; assert at least one `Boxplot` is rendered for each distributional metric on the page; assert NBadge appears beside each distributional metric; assert SpaceBadge appears on each metric card; assert TrendSparkline appears on each distributional card listed in Spec AC #1; assert EmptyState renders when the API returns zero data.
+
+**Implementation**:
+- Replace every `<DistributionBar dist={...} />` with `<Boxplot dist={...} unit={...} />`.
+- Add `trendMetricId`, `trendPercentile`, `trendUnit` props to each MetricCard usage on PR Cycle / Overview (LT, MTTR) / Flow (throughput) / Review Health (depth comments / depth reviewers).
+- Wrap each page's main render in an EmptyState fallback when the API result indicates zero data.
+- Delete `web/src/components/DistributionBar.tsx`.
+- Confirm no remaining references via `grep -r DistributionBar web/`.
+
+### 11. Anti-patterns doc — small-sample reporting section
+
+**Implementation** (`docs/anti-patterns.md`):
+- Append a new section: "## Honest small-sample reporting" — explains the n-badge thresholds (red <30, amber 30–100, green ≥100), references Vacanti and the spec's strategic decision #3, and explicitly says we do not display bootstrap CIs for the reasons in research notes.
+
+---
+
+## Test Plan
+
+### Unit tests (component)
+- [ ] `Boxplot.test.tsx` (~5 tests)
+- [ ] `NBadge.test.tsx` (~4 tests)
+- [ ] `SpaceBadge.test.tsx` (~3 tests)
+- [ ] `TrendSparkline.test.tsx` (~4 tests)
+- [ ] `ScopeSummaryHeader.test.tsx` (~3 tests)
+- [ ] `EmptyState.test.tsx` (~3 tests)
+- [ ] `formatDuration.test.ts` (~4 tests)
+- [ ] `MetricCard.test.tsx` (~4 tests)
+
+### Integration tests (page)
+- [ ] `Overview.test.tsx` — boxplots, NBadges, SpaceBadges, sparklines on LT/MTTR; EmptyState when zero deploys (~5 tests)
+- [ ] `PrCycle.test.tsx` — boxplots, NBadges, SpaceBadges, sparklines on coding/pickup/review/merge (~5 tests)
+- [ ] `Flow.test.tsx` — boxplots, NBadges, SpaceBadges, sparkline on throughput; EmptyState when zero issues (~4 tests)
+- [ ] `ReviewHealth.test.tsx` — boxplots on depth, NBadges, SpaceBadges, sparklines on depth (~4 tests)
+- [ ] `Quality.test.tsx` — SpaceBadges; ratio metrics get NBadge; no sparklines (deliberate per Strategic Decision #1) (~3 tests)
+- [ ] `App.test.tsx` (extend) — ScopeSummaryHeader visible below FilterBar (~1 test)
+
+### Acceptance tests
+- [ ] All per-plan ACs below.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `Boxplot` component renders min/P50/P75/P85/P95/max with median + P85 emphasised; adaptive tick formatting (Spec AC #11).
+2. `NBadge` renders red/amber/green per the threshold map; links to the new docs section on hover (Spec AC #10).
+3. `SpaceBadge` renders one letter per dimension with hover-revealed name + definition (Spec AC #14).
+4. `TrendSparkline` fetches the trend endpoint and renders a 12-week line chart with null-as-gap behaviour (Spec AC #1, partial).
+5. `ScopeSummaryHeader` renders below the filter controls and reflects current filter state (Spec AC #13).
+6. `EmptyState` renders an actionable message + docs link (Spec AC #15, partial).
+7. `MetricCard` integrates NBadge + SpaceBadge + optional TrendSparkline; when an empty-state body renders, the meta envelope still renders (Spec ACs #10, #14).
+8. Every existing page (Overview, PR Cycle, Flow, Review Health, Quality) renders `Boxplot` instead of `DistributionBar`; `DistributionBar.tsx` is deleted; no references remain via grep (Spec AC #11).
+9. Every distributional metric card listed in Spec AC #1 (PR Cycle pickup/review/merge/coding, DORA LT/MTTR, Flow throughput, Review Health depth) renders a TrendSparkline.
+10. `docs/anti-patterns.md` carries the new "Honest small-sample reporting" section.
+11. All new and modified UI code has corresponding tests.
+12. `pnpm typecheck` passes.
+13. `pnpm test` passes (existing + new web tests).
+14. `pnpm lint` passes.
+15. Every existing API consumer continues to work (no payload-shape regressions surfaced — verified by re-running existing page tests).
+16. All documentation listed in this plan's Documentation Impact has been updated.
+
+**Partial-state criterion** (this plan ships a cross-cutting refactor):
+- New top-level pages (Pipelines, Sprints) and per-page enhancements (CFD on Flow, status-hops on Outliers, review iterations on Review Health, force-push on PR Cycle) have not yet landed — they belong to plan 3. The shared UI building blocks they depend on are now in place.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/anti-patterns.md` | Add "## Honest small-sample reporting" section explaining the n-badge thresholds and the rationale for skipping bootstrap CIs. |
+| `CHANGELOG.md` | Entry for plan 2 — shared UI components + cross-cutting bar→boxplot swap + scope-summary header + SPACE/n badges + sparklines on existing distributional cards. |
+
+---
+
+## Out of Scope (this plan)
+
+- New top-level pages (Pipelines, Sprints) — plan 3.
+- Per-page enhancements (Flow CFD/time-in-status/cycle-by-type, Outliers status-hop category, Review Health review-iterations panel, PR Cycle force-push panel, Overview drill-through) — plan 3.
+- Per-row drill-through wiring on Outliers / Bottlenecks / Per-Repo tables — plan 3.
+- The full anti-pattern audit — plan 3.
+- Per-engineer aggregates of any kind (anti-pattern).
+- File-level hotspots; incident-tool integration; OAuth; multi-tenant.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 (Boxplot — 5 tests)
+- [x] AC #2 (NBadge — 5 tests)
+- [x] AC #3 (SpaceBadge — 5 tests)
+- [x] AC #4 (TrendSparkline — 4 tests)
+- [x] AC #5 (ScopeSummaryHeader — 4 tests + App.test.tsx)
+- [x] AC #6 (EmptyState — 4 tests)
+- [x] AC #7 (MetricCard host — 5 tests)
+- [x] AC #8 (DistributionBar deleted; grep confirms; Boxplot used everywhere)
+- [x] AC #9 (sparklines on PR Cycle ×4, Overview LT/MTTR, Review Health depth comments, Flow throughput)
+- [x] AC #10 (docs/anti-patterns.md "Honest small-sample reporting" section)
+- [x] AC #11 (12 web test files, 46 tests)
+- [x] AC #12 (typecheck green)
+- [x] AC #13 (server 203 + web 46 = 249 tests pass; root pnpm test chains both)
+- [x] AC #14 (lint clean — web outside biome scope per pre-existing convention)
+- [x] AC #15 (existing API consumers work — page tests confirm Overview/PrCycle paths)
+- [x] AC #16 (docs/anti-patterns.md + CHANGELOG.md updated)

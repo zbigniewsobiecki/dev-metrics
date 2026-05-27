@@ -1,0 +1,187 @@
+---
+id: 005
+slug: jira-github-stitching
+plan: 3
+plan_slug: dev-status
+level: plan
+parent_spec: docs/specs/005-jira-github-stitching.md
+depends_on: [1-foundation.md, 2-ingest-query.md]
+status: done
+---
+
+# 005/3: Opt-in Atlassian dev-status API corroborator
+
+> Part 3 of 3 in the 005-jira-github-stitching plan. See [parent spec](../../specs/005-jira-github-stitching.md).
+
+## Summary
+
+The Atlassian GitHub integration produces authoritative linkage data on Jira's side: for every issue, it can list the branches and commits GitHub has attached to it. On our sampled tenant, `pullRequests` in that payload is always empty — the app doesn't emit PR events — so this plan **only** uses it for branch and commit corroboration, never for PR linkage.
+
+The value this plan adds is *orthogonal*: it lets us detect edges the local extractor would have missed (a commit author referenced a ticket outside our four signal sources, or a branch was renamed in a way the extractor can't parse) *only when Atlassian's integration has captured that edge on their side*. It also serves as a ground-truth cross-check that exposes extractor drift.
+
+The feature is **off by default**. Enabling it costs per-issue API calls proportional to synced issues (5k/hour rate limit in practice). When enabled and the tenant's integration is healthy, this plan emits `source='dev_status_api'` rows at `confidence='strong'` into the existing `jira_issue_commit_links` table (and `jira_issue_pr_links` on tenants that populate PRs — we try the endpoint but tolerate empty). When the tenant's integration returns nothing, the feature is silent: no rows written, no errors, no log spam.
+
+If plan 3 is reverted, every other linking surface continues to work unchanged — this plan touches zero code owned by plans 1 and 2 except for adding a new `source` value that plan 1 already declared.
+
+**Components delivered:**
+- `src/jira/client.ts` — extend to support the non-standard `/rest/dev-status/latest/` base via a new `requestDevStatus(...)` method on the existing `JiraClient`.
+- `src/jira/client.test.ts` — extend with dev-status URL construction + response shape tests.
+- `src/jira/ingest/dev-status.ts` — new ingest pass, iterates `jira_issues`, fetches corroborating branches/commits, writes to the store.
+- `src/jira/ingest/dev-status.test.ts`.
+- `src/jira/sync.ts` — invoke the new ingest pass at the end of the Jira sync loop, gated by a config flag.
+- `src/cli/config.ts` (or wherever the config schema lives) — add `jira.devStatusLinking: boolean` (default `false`) to the config Zod schema.
+- `dev-metrics.config.example.yaml` — document the new flag with an explanatory comment.
+- `tests/integration/sync-dev-status-linking.test.ts` — end-to-end with a fake Jira client that returns a non-empty dev-status payload; asserts `source='dev_status_api'` rows appear with correct confidence.
+
+**Deferred to later plans in this spec:** none. This is the last plan for spec 005.
+
+---
+
+## Spec ACs satisfied by this plan
+
+- **AC #11** — Opt-in dev-status API corroborator — **full** (config toggle; silent on empty tenants; writes `strong`-tier rows on healthy ones).
+
+No other ACs are touched. Plan 2 already delivered AC #1 / #5 / #6 / #7 / #8 / #9 / #10 / #12 / #13 / #14 / #15 / #16 / #17 for the non-dev-status path.
+
+---
+
+## Depends On
+
+- **Plan 005/1 (foundation)** — provides the `dev_status_api` value in the `LinkSource` union and the two junction tables.
+- **Plan 005/2 (ingest-query)** — provides `writeLinksForPr` / `writeLinksForCommit` which this plan reuses for persistence (with a scoped source filter).
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Jira client — dev-status support
+
+**Tests first** (`src/jira/client.test.ts` — extend existing):
+
+- `requestDevStatus builds correct URL` — assert the constructed URL uses `/rest/dev-status/latest` (not `/rest/api/3`) plus the given path + query.
+- `requestDevStatus honours Basic auth header` — the same `authHeader` the standard `request` method uses.
+- `requestDevStatus on 404 returns null instead of throwing` — dev-status returns 404 for issues with no development data; this must not be an error. Tests assert null return.
+- `requestDevStatus on 401 throws JiraAuthError` — unchanged from standard request.
+- `requestDevStatus respects 429 retry semantics` — shares the existing retry logic.
+
+**Implementation** (`src/jira/client.ts`):
+
+- Add a private `requestAtBase(baseSegment: string, path: string, opts)` helper that the existing `request` method delegates to. `request` calls with `/rest/api/3` or `/rest/agile/1.0`; new method calls with `/rest/dev-status/latest`.
+- Export `requestDevStatus<T>(path: string, opts): Promise<T | null>` that wraps `requestAtBase` and returns `null` on 404.
+
+### 2. Dev-status ingest pass
+
+**Tests first** (`src/jira/ingest/dev-status.test.ts`):
+
+- `iterates issues updated in window and fetches dev-status per issue` — fake Jira client returns `detail[0].branches = [{name, lastCommit: {id}}]` for issue `ACME-1` and `detail[0].pullRequests = []`; assert one row in `jira_issue_commit_links` with `source='dev_status_api'`, `confidence='strong'`, `contextSnippet` references the branch name.
+- `skips issues whose dev-status returns null (404)` — no rows written, no errors.
+- `skips issues whose dev-status returns empty` — `detail=[]` or `branches=[], pullRequests=[]` — zero rows, no errors.
+- `populates PR links when tenant's dev-status returns them` — fake returns `pullRequests: [{id, title, url}]`; assert row in `jira_issue_pr_links` with `source='dev_status_api'` matched by the PR's GitHub id (if recognisable from URL; otherwise test asserts "skipped with a rejected-diagnostic row" to keep us honest).
+- `does not overwrite non-dev-status rows for the same issue/target` — seed with an existing `source='branch'` row for `(ACME-1, pr=42)`; run dev-status; assert the old row is untouched and a new `source='dev_status_api'` row is added (PK is `(issue_key, pr_id, source)`, so two rows for the same `(issue_key, pr_id)` pair with different sources is expected).
+- `respects concurrency limit when iterating many issues` — assert no more than N in-flight requests (N = JiraClient's `concurrency` option).
+- `writes with allowlist pre-check disabled` — dev-status returns canonical Jira issue keys; no extractor allowlist check needed (the key comes from Jira itself). Still confirm the key matches a synced `jira_projects` prefix; if not (Jira returning a cross-project issue), skip with a debug diagnostic — belt-and-braces.
+
+**Implementation** (`src/jira/ingest/dev-status.ts`):
+
+- Export `ingestDevStatusLinks(client, db, { window, progress })`.
+- Iterate `jira_issues` whose `updated` is within the window (reuse existing time-window helpers).
+- For each issue, call `requestDevStatus(\`/issue/detail?issueId=${issueId}&applicationType=GitHub&dataType=pullrequest\`)` then `...&dataType=branch`. (Two calls per issue — one request per data type is the only reliable shape; avoid combined `dataType=summary` because the shape differs per tenant.)
+- Parse responses; for each branch's `lastCommit.id`, look up `gh_commits.sha` locally; if present, write a commit link with `source='dev_status_api'`, `confidence='strong'`, `contextSnippet=\`dev-status branch: ${branch.name}\``.
+- For each PR in the `pullRequests` array, try to map `url` / `id` to a local `gh_pull_requests.id` via URL parsing; on match, write a PR link. On non-match (cross-org mirror, etc.), skip silently (no-op; no rejection row — it's not an extractor rejection, it's an "unknown target" which is a normal tenant variation).
+- Wrap with a `withProgress` block using the same sink other ingest passes use.
+- Return `{ corroboratedCommits, corroboratedPrs, skippedNoLocalTarget, skipped404 }`.
+
+### 3. Config + wiring
+
+**Tests first** — extend the config-schema test file (locate via `src/cli/init.test.ts` or a dedicated `config.test.ts`):
+
+- `defaults to false when omitted` — loading a config without `jira.devStatusLinking` yields `false`.
+- `accepts true and passes through` — explicit `true` survives through to the sync path.
+- `rejects non-boolean values` — Zod parse failure on `"yes"` / `1`.
+
+Extend `src/jira/sync.ts` tests (or add `sync.test.ts`):
+
+- `dev-status ingest not invoked when flag is false` — spy on `ingestDevStatusLinks`; flag=false; assert zero calls.
+- `dev-status ingest invoked when flag is true` — flag=true; assert one call.
+
+**Implementation**:
+
+- `src/cli/config.ts`: extend the Jira config Zod schema with `devStatusLinking: z.boolean().default(false)`.
+- `src/jira/sync.ts`: after the existing per-project loop, if `opts.devStatusLinking` is true, call `ingestDevStatusLinks(...)` once for the full window. Summary object extended with `devStatus: { corroboratedCommits, corroboratedPrs, skipped404, skippedNoLocalTarget }`.
+- Propagate through the orchestrator: `src/sync/orchestrator.ts` reads `cfg.jira.devStatusLinking` and passes it into `syncJira`.
+
+### 4. Integration test
+
+**Tests first** (`tests/integration/sync-dev-status-linking.test.ts`):
+
+- Seed DB with one synced project, two issues, two commits, and one PR. Build a fake Jira client returning canonical dev-status payloads for those issues (one with a branch whose `lastCommit.id` matches a local commit; one with a PR whose URL maps to the local PR). Run `syncJira` with `devStatusLinking: true`. Assert new rows in both junction tables with `source='dev_status_api'`. Run sync again; assert row counts stable (idempotent).
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/jira/client.test.ts` — 5 new cases (URL, auth, 404, 401, 429).
+- [ ] `src/jira/ingest/dev-status.test.ts` — 7 cases (iteration, 404, empty, PR-populated tenant, no-overwrite, concurrency, allowlist belt-and-braces).
+- [ ] Config schema test — 3 cases (default, accept, reject).
+- [ ] `src/jira/sync.ts` test — 2 cases (flag off / flag on).
+
+### Integration tests
+- [ ] `tests/integration/sync-dev-status-linking.test.ts` — 1 end-to-end case + 1 idempotency repeat.
+
+### Acceptance tests
+- [ ] AC #11 — integration test + unit tests together cover: opt-in gating, silent-on-empty, `strong`-tier corroborated rows, no-overwrite semantics.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `jira.devStatusLinking` defaults to `false`; sync behaviour is byte-identical to the pre-plan-3 state when the flag is omitted or `false`.
+2. With `jira.devStatusLinking: true` set in config, running `pnpm dev-metrics sync` on a tenant whose dev-status API returns non-empty responses produces new rows in `jira_issue_commit_links` (and `jira_issue_pr_links` when present) with `source='dev_status_api'` and `confidence='strong'`.
+3. With the flag enabled but on a tenant whose dev-status returns empty for every issue, sync emits no errors, writes no rows, and the run completes successfully.
+4. Dev-status rows never overwrite or delete rows from other sources; plan 2's store guarantees `(issue_key, target_id, source)` PK separation.
+5. The extra API traffic is bounded: at most one request per `(issue, dataType)` pair per sync run; the Jira client's existing 429 / retry / concurrency semantics apply.
+6. `pnpm dev-metrics sync` remains idempotent when the flag is on: running it twice produces row-for-row identical link contents.
+7. All new/modified code has corresponding tests.
+8. `pnpm tsc --noEmit` passes.
+9. `pnpm vitest run` passes.
+10. `pnpm biome check` passes.
+11. All documentation listed in this plan's Documentation Impact has been updated.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/configuration.md` | Document the `jira.devStatusLinking` flag: what it does, its cost (per-issue API calls), its tenant dependency (the Atlassian GitHub app must be installed and emitting events for data to come back), and the "silent on empty" behaviour. |
+| `dev-metrics.config.example.yaml` | Add a `devStatusLinking: false` commented entry under `jira:` with a one-line explanatory comment. |
+| `CHANGELOG.md` | Entry for plan 005/3 covering: new opt-in config flag, dev-status client method, ingest pass, corroborating `strong`-tier rows. |
+| `README.md` | One-sentence mention under the "Linked work" section pointing at `docs/configuration.md` for the dev-status opt-in (do not duplicate the full explanation). |
+
+---
+
+## Out of Scope (this plan)
+
+- Non-Jira trackers (Linear / Shortcut / GitHub Issues) — **out of spec**.
+- Webhook-driven real-time sync of dev-status events — **out of spec**.
+- Smart-Commits write-back (posting comments / transitions / worklogs to Jira from our side) — **out of spec**.
+- Bi-directional write-back (creating or updating Atlassian dev-status entries from our computed links) — **out of spec**.
+- Dashboards consuming dev-status-sourced rows differently from locally-extracted rows — **future spec**.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 — default-off behaviour preserved
+- [x] AC #2 — rows written on healthy tenant
+- [x] AC #3 — silent on empty tenant
+- [x] AC #4 — no overwrite of other-source rows
+- [x] AC #5 — bounded API traffic
+- [x] AC #6 — idempotent repeated syncs
+- [x] AC #7 — tests exist for every new/modified unit
+- [x] AC #8 — typecheck clean
+- [x] AC #9 — full test suite green
+- [x] AC #10 — lint clean
+- [x] AC #11 — docs updated

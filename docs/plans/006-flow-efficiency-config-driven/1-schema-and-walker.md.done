@@ -1,0 +1,186 @@
+---
+id: 006
+slug: flow-efficiency-config-driven
+plan: 1
+plan_slug: schema-and-walker
+level: plan
+parent_spec: docs/specs/006-flow-efficiency-config-driven.md
+depends_on: []
+status: done
+---
+
+# 006/1: Schema additions + shared status-history walker
+
+> Part 1 of 3 in the `006-flow-efficiency-config-driven` plan. See [parent spec](../../specs/006-flow-efficiency-config-driven.md).
+
+## Summary
+
+Lay the foundation both later plans in this spec depend on, and do it **without changing any user-visible behaviour**. Two things happen here.
+
+First, the config schema grows one optional field — `gateKind` — on `ColumnRoleEntrySchema`, with a `.refine()` that rejects the field on rows whose `role` is anything other than `gate`. Existing configs validate unchanged because the field is optional with no default. The enum is closed to the five categories spec 006 constrains.
+
+Second, the per-issue status-history walk that `cfd.ts` already performs inline gets extracted into a new module, `src/metrics/status-history.ts`, and `cfd.ts` is refactored to call it. The walker yields a typed segment stream (status ID, status name, entered-at, left-at) so the next plan's classifier can consume status names while CFD continues to consume status IDs — one code path, two consumers. CFD's snapshot test is the acceptance gate: if the refactor is correct, the snapshot stays byte-identical.
+
+This plan **ships dormant** with respect to `flow_efficiency`. The output of `dev-metrics get flow_efficiency` does not change after merging plan 1 alone — the feature goes live in plan 2. What plan 1 buys you is a small, reviewable diff that isolates the schema change and the primitive extraction, so any regression is narrow.
+
+**Components delivered:**
+- `src/config/schema.ts` — add optional `gateKind` enum; cross-field refine
+- `src/metrics/status-history.ts` (new) — `walkStatusHistory(...)` pure function
+- `src/metrics/status-history.test.ts` (new) — walker unit tests
+- `src/config/schema.test.ts` — extend with `gateKind` refine assertions (or co-locate with existing schema tests)
+- `src/metrics/cfd.ts` — refactor to call the walker; zero behaviour change
+
+**Deferred to later plans in this spec:**
+- The classifier that consumes the walker output + the `gateKind` config → plan 2
+- The `flow.ts` rewrite that uses the classifier → plan 2
+- All documentation, the example config entry demonstrating `gateKind` usage, and the README / architecture-diagram updates → plan 3
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC **#7** (existing `flowEfficiency` fields keep their names/types/semantics) — **partial**: plan 1 guarantees the config schema stays additive (`gateKind` is optional; no existing field is renamed or retyped). Plan 2 guarantees the same for the runtime output shape.
+- Spec AC **#10** (CFD computation produces the same output as before this spec) — **full**: the refactor is a pure extraction, and the existing CFD snapshot is the test that proves it.
+
+All other spec ACs are explicitly out of scope for this plan.
+
+---
+
+## Depends On
+
+- No prior plans in this spec.
+- Existing CFD snapshot test in the repo must be passing at the point of merge — it's the protection for AC #10.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Extend `ColumnRoleEntrySchema` with an optional `gateKind` field
+
+**Tests first** (`src/config/schema.test.ts`, extending existing):
+- `accepts a gate entry with gateKind: 'code-review'` — parsing a config with `{ role: 'gate', gateKind: 'code-review' }` succeeds and round-trips.
+- `accepts a gate entry without gateKind (backward compat)` — `{ role: 'gate' }` still parses, returning no `gateKind` on the output.
+- `accepts a gate entry for each of the 5 kinds` — exercise `code-review | qa | deploy | external-blocker | other`.
+- `rejects gateKind on a non-gate entry` — `{ role: 'active-work', gateKind: 'qa' }` fails Zod parsing with a message mentioning `gateKind` and `gate`.
+- `rejects an unknown gateKind value` — `{ role: 'gate', gateKind: 'security-review' }` fails parse.
+- `rejects gateKind on a terminal / backlog entry` — two parametrised cases confirming the refine fires.
+
+**Implementation** (`src/config/schema.ts`):
+- Add a new `GateKindSchema`: `z.enum(['code-review', 'qa', 'deploy', 'external-blocker', 'other'])` exported alongside `ColumnRoleSchema`.
+- Mutate `ColumnRoleEntrySchema` to:
+  - Add `gateKind: GateKindSchema.optional()` as a new field
+  - Wrap the object in `.refine((e) => e.gateKind === undefined || e.role === 'gate', 'gateKind may only be set when role is "gate"')`.
+- Re-export both the schema and the inferred TypeScript type so plan 2 (`classifier.ts`) can import the type.
+- Do **not** change `FlowConfigSchema` — the `columnRoles` array already accepts the updated entry shape transitively.
+
+### 2. Create `src/metrics/status-history.ts`
+
+**Tests first** (`src/metrics/status-history.test.ts`, new file):
+- `yields a single open segment when there are no status transitions` — given `initialStatus = {id: 'X', name: 'To Do'}`, `issueCreated = T0`, no changelog rows, `resolutiondate = T1` → one segment `{statusId:'X', statusName:'To Do', enteredAt:T0, leftAt:T1}`.
+- `yields two segments for a single transition` — one transition `To Do → In Progress` at T1, resolved at T2 → segments `[{…'To Do', T0, T1}, {…'In Progress', T1, T2}]`.
+- `ignores non-status items in changelog rows` — a row carrying `[{field:'assignee', …}, {field:'status', …}]` only emits the status item's segment.
+- `sorts defensively on out-of-order changelog rows` — two rows delivered in reversed timestamp order still produce chronologically correct segments.
+- `collapses consecutive no-op status items` — if a row says `To Do → To Do` (same status), no new segment is created (guard for malformed Jira events).
+- `returns an empty array when neither initial status nor transitions are known` — defensive path; documents the expectation.
+- `exposes both statusId and statusName on every segment` — callers (CFD vs classifier) consume different fields.
+- `handles an in-flight issue (resolutiondate = null) with an explicit closing timestamp` — walker accepts `closeAt` param; if null, final segment's `leftAt` is `null`.
+
+**Implementation** (`src/metrics/status-history.ts`):
+- Export a type `StatusSegment = { statusId: string | null; statusName: string | null; enteredAt: string; leftAt: string | null }`.
+- Export function:
+  ```
+  walkStatusHistory(args: {
+    initialStatus: { id: string | null; name: string | null };
+    issueCreated: string;
+    closeAt: string | null;
+    changelogRows: Array<{ created: string; itemsJson: string }>;
+  }): StatusSegment[]
+  ```
+- Parse `itemsJson` defensively — `try/catch JSON.parse`, skip malformed. Only extract items where `field === 'status'`.
+- Sort rows by `created` ascending before walking.
+- Return segments in chronological order; first segment's `enteredAt = issueCreated`; final segment's `leftAt = closeAt` (nullable).
+- Pure function: no DB access, no logging, no global state. Deterministic.
+
+### 3. Refactor `src/metrics/cfd.ts` to call the walker
+
+**Tests first:**
+- CFD's existing snapshot test must continue to pass (no expected-value changes).
+- Extend one existing CFD test with a directly-observable assertion that CFD's output for a known multi-transition fixture remains byte-identical.
+
+**Implementation** (`src/metrics/cfd.ts:138-200`):
+- Replace the inline `transitionsByIssue` construction (current lines ~180-200) with a per-issue call to `walkStatusHistory`.
+- Feed each issue's `created`, its `statusId` (for `initialStatus.id`), the relevant changelog rows, and `scope.to` as `closeAt`.
+- Downstream code continues to consume `statusId` via the segment's `statusId` field.
+- Delete the inline transition-sort call — the walker handles it.
+- Do not change any other CFD logic — bucket counting, column mapping, day-step computation all stay exactly as-is.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/config/schema.test.ts` — +6 tests on `gateKind` acceptance and refine rejection.
+- [ ] `src/metrics/status-history.test.ts` — 8 new tests covering walker behaviour end-to-end on synthetic inputs.
+
+### Integration tests
+- [ ] CFD's existing snapshot test continues to pass after the refactor — no new integration test required; the existing one is the guard.
+
+### Acceptance tests
+- [ ] AC #10 satisfied by the CFD snapshot staying green.
+- [ ] AC #7 (partial, schema side) satisfied by the schema tests covering the backward-compat "existing entries still parse" case.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `ColumnRoleEntrySchema.parse({ role: 'gate', gateKind: 'qa' })` succeeds; each of the five `gateKind` values parses successfully on a `gate` entry.
+2. `ColumnRoleEntrySchema.parse({ role: 'active-work', gateKind: 'qa' })` throws a Zod error whose message references both `gateKind` and `gate`.
+3. `ColumnRoleEntrySchema.parse({ role: 'gate' })` still succeeds and yields no `gateKind` on the output (backward compat).
+4. `walkStatusHistory` is a pure function with no DB dependency and no external side effect; invoking it twice with the same inputs yields deep-equal outputs.
+5. `walkStatusHistory` emits chronologically ordered `StatusSegment[]` whose `enteredAt` values are monotonically non-decreasing.
+6. CFD's existing snapshot test passes unchanged after the refactor. `pnpm test -- cfd` produces the same result pre- and post-refactor.
+7. `pnpm typecheck` passes.
+8. `pnpm lint` passes.
+9. All new/modified code has corresponding tests.
+10. The Documentation Impact entry for this plan (CHANGELOG) has been added.
+
+**Partial-state criterion** (this plan ships dormant):
+- The output of `dev-metrics get flow_efficiency --json` is **unchanged** from pre-plan-1 — `value: null` with the existing v1-placeholder reason. Plan 2 takes it live.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `CHANGELOG.md` | New entry under the upcoming release: *"chore(flow): extract shared `walkStatusHistory` helper; add optional `gateKind` on `flow.columnRoles[]` gate entries (no runtime behaviour change yet)."* |
+
+All other docs update in plan 3, where the feature is end-to-end ready to describe.
+
+---
+
+## Out of Scope (this plan)
+
+- Building the classifier that consumes `gateKind` — plan 2.
+- Rewriting `flow.ts`'s flow-efficiency branch — plan 2.
+- Wiring `config.flow` through `handlers.ts` → `computeFlow` — plan 2.
+- Updating `docs/metrics.md`, `docs/configuration.md`, `docs/anti-patterns.md`, `docs/architecture.md`, `dev-metrics.config.example.yaml`, `README.md` — plan 3.
+- Per-issue flow-efficiency drill-through (out of scope for spec 006).
+- Business-hours adjustment (out of scope for spec 006).
+- Any UI change (out of scope for spec 006).
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 — five `gateKind` values all parse on `gate` entries (schema.test.ts)
+- [x] AC #2 — non-gate entries with `gateKind` throw with message mentioning both terms
+- [x] AC #3 — backward-compat: `gate` without `gateKind` still parses, field absent on output
+- [x] AC #4 — `walkStatusHistory` is pure, deterministic (same-input → deep-equal output test)
+- [x] AC #5 — `enteredAt` values are monotonically non-decreasing across returned segments
+- [x] AC #6 — CFD's existing snapshot test passes unchanged (`pnpm test -- cfd` green)
+- [x] AC #7 — `pnpm typecheck` passes
+- [ ] AC #8 — `pnpm lint` passes — **caveat**: one pre-existing lint error in `src/metrics/quality.test.ts:68` ("Do not shadow the global toString property") present on main before this plan started; untouched by plan 1; deferred to a separate adhoc fix outside this spec.
+- [x] AC #9 — all new/modified code has corresponding tests (34 tests added/extended)
+- [x] AC #10 — CHANGELOG entry added under "spec 006 plan 1 — schema-and-walker"

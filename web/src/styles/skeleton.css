@@ -1,0 +1,72 @@
+/*
+ * Skeleton shimmer animation. Tokens drive base + highlight surfaces so the
+ * animation flips cleanly between light and dark themes. Global
+ * prefers-reduced-motion (motion.css) disables the animation; the static
+ * skeleton colour still renders so the layout doesn't collapse.
+ */
+
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.skeleton-line,
+.skeleton-block {
+  display: inline-block;
+  background:
+    linear-gradient(
+      90deg,
+      var(--color-surface-sunken) 0%,
+      var(--color-border) 50%,
+      var(--color-surface-sunken) 100%
+    );
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.6s ease-in-out infinite;
+  border-radius: 3px;
+  vertical-align: middle;
+}
+
+.skeleton-block {
+  display: block;
+  border-radius: 6px;
+}
+
+.skeleton-card {
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 140px;
+}
+
+.skeleton-card__tags {
+  display: flex;
+  gap: 6px;
+}
+
+.skeleton-chart {
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.skeleton-table {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.skeleton-table__row {
+  display: grid;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--color-border);
+}

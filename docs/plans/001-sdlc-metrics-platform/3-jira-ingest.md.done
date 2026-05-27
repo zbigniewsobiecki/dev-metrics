@@ -1,0 +1,340 @@
+---
+id: 001
+slug: sdlc-metrics-platform
+plan: 3
+plan_slug: jira-ingest
+level: plan
+parent_spec: docs/specs/001-sdlc-metrics-platform.md
+depends_on: [1-foundation.md]
+status: pending
+---
+
+# 001/3: Jira ingestion — jira.js client, two-phase fetch, changelog + worklogs into SQLite
+
+> Part 3 of 5 in the 001-sdlc-metrics-platform plan. See [parent spec](../../specs/001-sdlc-metrics-platform.md).
+
+## Summary
+
+Makes `dev-metrics sync --source jira` actually pull data. Wires a thin wrapper around `jira.js` (Basic Auth + API token), adds Jira credential validation to the `init` flow, discovers custom fields dynamically (Story Points, Sprint, Epic Link, …), and ingests projects, boards, sprints, issues (via two-phase ID-harvest → bulk-hydrate), issue changelogs (via bulk-fetch), comments, worklogs, and users. Uses the mandatory `/rest/api/3/search/jql` endpoint with `nextPageToken` cursor pagination (the legacy `/search` was retired October 2025).
+
+This plan ships **curl-testable Jira data** in SQLite. No metrics, no UI.
+
+Independent of plan 2 — can land in either order.
+
+**Components delivered:**
+- `src/jira/client.ts` — typed wrapper around `jira.js` with Basic Auth, 429 retry, concurrency throttle
+- `src/jira/validate.ts` — credential + permission validation
+- `src/jira/custom-fields.ts` — custom-field discovery and a resolver (`resolveFieldId('Story Points', projectKey)`)
+- `src/jira/ingest/*.ts` — per-resource ingestion modules
+- `src/jira/watermark.ts` — per-(resource, project) watermarks
+- Updates to `src/cli/init.ts` (Jira validate step) and `src/cli/sync.ts` (Jira source handler)
+- Updates to `docs/api-auth.md`, `docs/sync.md`, `docs/configuration.md`
+
+**Deferred to later plans in this spec:**
+- GitHub ingestion (plan 2)
+- Orchestration when both sources requested (plan 4)
+- User-identity auto-match between GitHub ↔ Jira (plan 4 — needs both sides ingested)
+- Metric computation, server, UI (plans 4, 5)
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC #1 (init validates credentials) — **partial** (Jira validation added)
+- Spec AC #2 (sync streams progress, rate-limit, no silent drops) — **partial** (Jira side)
+- Spec AC #3 (incremental + `--full-resync`) — **partial** (Jira side)
+- Spec AC #4 (SQLite populated with Jira tables including raw JSON) — **partial** (Jira side)
+- Spec AC #16 (10 repos + 5 Jira projects / 1yr in under 30 min) — **partial** (Jira half; 5 projects of 1yr must complete within ~10 min on a typical laptop given Jira's points budget)
+- Spec AC #17 (rate-limit respect, honor Retry-After) — **partial** (Jira side)
+
+---
+
+## Depends On
+
+- Plan 1 (foundation) — schema (`jira_*`, `jira_fields`, `sync_watermarks`), credential storage, CLI shell, logger, progress reporter, date helpers.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Jira client wrapper
+
+**Tests first** (`src/jira/client.test.ts`):
+- `createClient({baseUrl, email, token}) returns a jira.js client with Basic Auth header`
+- `on 429 response, waits Retry-After seconds and retries (respects header)`
+- `concurrent request cap honored (max 8 in-flight by default, configurable)`
+- `ascertain all responses logged at debug with duration and status`
+
+**Implementation** (`src/jira/client.ts`):
+- `interface JiraClientOptions { baseUrl: string; email: string; token: string; concurrency?: number; maxRetries?: number }`
+- `createClient(opts): { raw: Version3Client; wrapped: WrappedClient }`
+- `WrappedClient` exposes methods that call `raw.xyz(...)` inside a retry/throttle wrapper:
+  - 429 → honor `Retry-After` header, exponential backoff with jitter after the header's seconds
+  - 5xx → exponential backoff (max 3 retries)
+  - `X-RateLimit-NearLimit: true` → slow down (insert 500ms delay on next request)
+  - Concurrency gate via `p-limit` or equivalent
+
+### 2. Jira credential + permission validation
+
+**Tests first** (`src/jira/validate.test.ts`):
+- `validateJiraCredentials calls /myself and returns accountId + displayName`
+- `throws AuthError on 401`
+- `throws PermissionError if myself lacks 'Browse Projects' permission on at least one configured project`
+
+**Implementation** (`src/jira/validate.ts`):
+- `validateJiraCredentials(client, projectKeys?: string[]): Promise<{ accountId; displayName; emailAddress?; projectPermissions: Record<string, string[]> }>`
+- If `projectKeys` supplied, calls `/rest/api/3/mypermissions?projectKey=XYZ&permissions=BROWSE_PROJECTS`.
+
+**CLI wiring update** (`src/cli/init.ts`):
+- After keychain storage of URL + email + token, call `validateJiraCredentials`; print the confirmed identity or surface actionable error.
+
+### 3. Custom-field discovery
+
+**Tests first** (`src/jira/custom-fields.test.ts`):
+- `discoverFields populates jira_fields with id/key/name/custom/schema`
+- `resolveFieldId('Story Points', projectKey) returns customfield_10016 for a fixture`
+- `resolveFieldId returns null for unknown field name`
+- `Sprint field (schema.custom=com.pyxis.greenhopper.jira:gh-sprint) identified correctly`
+- `Epic Link (schema.custom=com.pyxis.greenhopper.jira:gh-epic-link) identified correctly`
+
+**Implementation** (`src/jira/custom-fields.ts`):
+- `discoverFields(client, db): Promise<void>` — calls `GET /rest/api/3/field`, upserts rows in `jira_fields`.
+- `resolveFieldId(db, fieldNameOrSchema, projectKey?): string | null` — lookup by (a) `schema.custom` first (stable), (b) `name` as fallback.
+- Commonly needed resolvers memoized: `storyPointsFieldId()`, `sprintFieldId()`, `epicLinkFieldId()`, `rankFieldId()`.
+
+### 4. Watermark helpers
+
+**Tests first** (`src/jira/watermark.test.ts`):
+- Same shape as GitHub plan — `readWatermark('issues', 'PROJKEY')`, `bumpWatermark`, `writeWatermark`.
+
+**Implementation** (`src/jira/watermark.ts`):
+- Mirrors `src/github/watermark.ts`.
+
+### 5. Projects + components + versions + statuses ingestion
+
+**Tests first** (`src/jira/ingest/projects.test.ts`):
+- `ingestProject populates jira_projects, jira_project_versions, jira_project_components with raw_json`
+- `ingestProject also stores project-specific statuses (via /project/{key}/statuses — flattened with statusCategory.key preserved)`
+- `ingestProject is idempotent`
+
+**Implementation** (`src/jira/ingest/projects.ts`):
+- `ingestProject(client, db, key): Promise<{ projectId: string }>`
+
+### 6. Boards + board-configuration ingestion
+
+**Tests first** (`src/jira/ingest/boards.test.ts`):
+- `ingestBoards paginates /board?projectKeyOrId=XYZ`
+- `ingestBoardConfiguration captures columns with status IDs and WIP min/max`
+- `column ordinal preserved (first column index 0)`
+
+**Implementation** (`src/jira/ingest/boards.ts`):
+- `ingestBoards(client, db, projectKey): Promise<number[]>` — returns board IDs.
+- `ingestBoardConfiguration(client, db, boardId): Promise<void>` — populates `jira_boards`, `jira_board_columns`.
+
+### 7. Sprints ingestion
+
+**Tests first** (`src/jira/ingest/sprints.test.ts`):
+- `ingestSprints paginates /board/{id}/sprint?state=future,active,closed`
+- `stores startDate, endDate, completeDate, goal, state, origin_board_id`
+- `sprints with no dates set are stored with nulls (future sprints)`
+
+**Implementation** (`src/jira/ingest/sprints.ts`):
+- `ingestSprints(client, db, boardIds: number[]): Promise<void>`
+
+### 8. Issues ingestion — two-phase (ID harvest → bulk hydrate)
+
+**Tests first** (`src/jira/ingest/issues.test.ts`):
+- `harvestIssueIds returns IDs updated >= watermark via /search/jql with fields=['updated'], nextPageToken paginated`
+- `harvestIssueIds treats reconciled IDs as strong reads (no JSIS eventual-consistency drop)`
+- `hydrateIssues calls /issue/bulkfetch in batches of 100`
+- `hydrateIssues with expand=['names'] stores the name→id map for later decode`
+- `full-resync sets watermark to 1970 and re-fetches all`
+- `custom fields (Story Points, Sprint) extracted to dedicated columns when present`
+- `Sprint field handles both legacy string-blob and modern object shapes`
+- `parent_key captured for subtasks AND epic children (unified under parent field)`
+- `status_category_key populated from status.statusCategory.key`
+
+**Implementation** (`src/jira/ingest/issues.ts`):
+- `harvestIssueIds(client, db, projectKey, since, fullResync): Promise<string[]>`
+- `hydrateIssues(client, db, issueIds: string[]): Promise<void>`
+- `ingestIssues(client, db, projectKey, opts): Promise<{count}>` — compose the two.
+- Sprint parsing helper in `src/jira/parse-sprint-field.ts` with unit tests for both shapes.
+
+### 9. Changelog bulk ingestion
+
+**Tests first** (`src/jira/ingest/changelog.test.ts`):
+- `ingestChangelogBulk calls /rest/api/3/changelog/bulkfetch with up to 1000 issue IDs per batch`
+- `fieldIds filter restricts payload (e.g., ['status','assignee','resolution','Sprint','customfield_10016'])`
+- `dedupe on changelog id across re-fetches`
+- `items JSON preserved as-is for later metric derivation`
+- `Epic Link, Parent, Parent Link, IssueParentAssociation changelog items all accepted (dual-emit period)`
+
+**Implementation** (`src/jira/ingest/changelog.ts`):
+- `ingestChangelogBulk(client, db, issueIds: string[], fieldIds?: string[]): Promise<void>`
+
+### 10. Comments ingestion
+
+**Tests first** (`src/jira/ingest/comments.test.ts`):
+- `ingestComments fetches /issue/{id}/comment and stores body_adf as JSON`
+- `updated comments are upserted (dedupe on comment id)`
+- `visibility-restricted comments we can see are stored; ones we can't see are silently absent (logged at debug)`
+
+**Implementation** (`src/jira/ingest/comments.ts`):
+- `ingestCommentsForIssue(client, db, issueId): Promise<void>`
+- Called only for issues whose `updated` moved forward since last sync.
+
+### 11. Worklogs ingestion (instance-wide incremental)
+
+**Tests first** (`src/jira/ingest/worklogs.test.ts`):
+- `ingestWorklogsIncremental calls /worklog/updated?since=<epochMs>, batches IDs, then /worklog/list`
+- `ingestWorklogsDeleted calls /worklog/deleted?since=<epochMs> and removes rows locally`
+- `started timestamp (user-editable semantic time) stored separately from created (audit)`
+
+**Implementation** (`src/jira/ingest/worklogs.ts`):
+- `ingestWorklogsIncremental(client, db, since: Date, opts): Promise<void>`
+- `ingestWorklogsDeleted(client, db, since: Date): Promise<void>`
+
+### 12. Users ingestion
+
+**Tests first** (`src/jira/ingest/users.test.ts`):
+- `ingestUsersBulk fetches /user/bulk?accountId=... for accountIds discovered during issue/comment/changelog sync`
+- `user rows upsert with account_type preserved (atlassian|app|customer)`
+- `emailAddress may be null; stored as null not empty string`
+
+**Implementation** (`src/jira/ingest/users.ts`):
+- `upsertJiraUser(db, apiUser): void` — called inline from other ingestors.
+- `backfillMissingUsers(client, db, accountIds): Promise<void>` — post-sync pass to fetch metadata for any accountIds referenced but not yet fully hydrated.
+
+### 13. Sync orchestrator — Jira only
+
+**Tests first** (`src/jira/sync.test.ts`):
+- `syncJira drives in order: discover fields → projects → boards → sprints → issues (two-phase) → changelog (bulk, for updated issues) → comments (per-updated-issue) → worklogs (incremental) → users (backfill)`
+- `progress.end called per ingestor`
+- `partial failure in one ingestor does not corrupt others' watermarks`
+- `rate-limit state (points-remaining estimate) reported at start/end`
+- `fullResync cascades to all ingestors`
+
+**Implementation** (`src/jira/sync.ts`):
+- `syncJira(db, credentials, {projects, from, to, fullResync, progress}): Promise<{summary: SyncSummary}>`
+
+### 14. CLI sync wiring — Jira source handler
+
+**Tests first** (`src/cli/sync.test.ts` — extends plan 2's file):
+- `sync --source jira invokes syncJira with parsed args`
+- `sync --source jira --jira-projects ABC,XYZ limits to those projects`
+- `sync --source jira respects --full-resync`
+- `sync --source jira exits non-zero on ingestor failure`
+
+**Implementation** (updates to `src/cli/sync.ts`):
+- Add Jira branch to the source dispatcher.
+
+### 15. MSW-based integration test
+
+**Tests first** (`tests/integration/jira.integration.test.ts`):
+- Full sync against MSW Jira handlers with:
+  - 1 project, 1 board, 2 sprints
+  - 10 issues with varying types (Story, Bug, Task, Sub-task, Epic)
+  - Changelog entries per issue (status transitions, assignee changes, sprint assignments)
+  - Comments per issue (including one ADF-formatted)
+  - Worklogs for 3 issues
+  - 5 users
+- Asserts all `jira_*` tables populated.
+- Asserts idempotency (second run no-ops).
+- Asserts `sync_watermarks` populated per (resource, project).
+- Asserts custom fields (Story Points, Sprint) extracted correctly to normalized columns.
+- Asserts sprint changelog reconstruction data is present (even though interpretation is plan 4).
+
+### 16. Fixtures
+
+**Setup:** `tests/fixtures/jira/*.json` — response payloads for `/field`, `/project/{key}`, `/board`, `/board/{id}/configuration`, `/board/{id}/sprint`, `/search/jql`, `/issue/bulkfetch`, `/changelog/bulkfetch`, `/issue/{id}/comment`, `/worklog/updated`, `/worklog/list`, `/worklog/deleted`, `/users/search`.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/jira/client.test.ts`: ~4 tests
+- [ ] `src/jira/validate.test.ts`: ~3 tests
+- [ ] `src/jira/custom-fields.test.ts`: ~5 tests
+- [ ] `src/jira/watermark.test.ts`: ~3 tests
+- [ ] `src/jira/parse-sprint-field.test.ts`: ~3 tests (legacy + modern + mixed)
+- [ ] `src/jira/ingest/projects.test.ts`: ~3 tests
+- [ ] `src/jira/ingest/boards.test.ts`: ~3 tests
+- [ ] `src/jira/ingest/sprints.test.ts`: ~3 tests
+- [ ] `src/jira/ingest/issues.test.ts`: ~9 tests
+- [ ] `src/jira/ingest/changelog.test.ts`: ~5 tests
+- [ ] `src/jira/ingest/comments.test.ts`: ~3 tests
+- [ ] `src/jira/ingest/worklogs.test.ts`: ~3 tests
+- [ ] `src/jira/ingest/users.test.ts`: ~3 tests
+- [ ] `src/jira/sync.test.ts`: ~5 tests
+- [ ] `src/cli/sync.test.ts` (Jira additions): ~4 tests
+
+### Integration tests
+- [ ] `tests/integration/jira.integration.test.ts` — full MSW-based sync; ~7 assertion blocks.
+
+### Acceptance tests
+- [ ] `pnpm dev-metrics sync --source jira --jira-projects <real-project>` against a real Jira instance populates every `jira_*` table. (Smoke test, not CI — documented in CONTRIBUTING.)
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `pnpm dev-metrics init` prompts for Jira base URL + email + API token, validates by calling `/myself`, and exits 0 on success.
+2. Invalid Jira credentials surface an actionable error with a link to https://id.atlassian.com/manage-profile/security/api-tokens and exit non-zero.
+3. `pnpm dev-metrics sync --source jira --jira-projects ABC --from 2026-01-01` populates `jira_projects`, `jira_project_versions`, `jira_project_components`, `jira_boards`, `jira_board_columns`, `jira_sprints`, `jira_issues`, `jira_issue_changelog`, `jira_comments`, `jira_worklogs`, `jira_users`, `jira_fields` in the local DB.
+4. Re-running the same sync upserts no new rows.
+5. `--full-resync` resets watermarks and re-ingests.
+6. On 429 Jira response with `Retry-After: N`, the client waits exactly N seconds before retrying; covered by unit test.
+7. Every row in every `jira_*` table (except junction tables `jira_board_columns`) has a non-null `raw_json` column.
+8. Custom-field resolution: `resolveFieldId` returns the correct `customfield_XXXXX` ID for a given fixture.
+9. Sprint field on an issue is parsed correctly for both legacy-string and modern-object shapes.
+10. `pnpm typecheck`, `pnpm lint`, `pnpm test` all pass.
+11. All new/modified code has corresponding tests.
+12. All documentation listed in "Documentation Impact" has been updated.
+
+**Partial-state criterion:**
+- After this plan merges but before plan 4, `sync --source jira` works end-to-end; `sync --source github` also works (from plan 2); bare `sync` (no source) still exits with the plan-1 stub. Plan 4 adds orchestration.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/api-auth.md` | Add Jira section: API-token creation, Basic Auth header format, required permissions, `baseUrl` format, storage location. |
+| `docs/sync.md` | Add Jira-sync section: two-phase pattern (harvest → hydrate), bulk changelog, worklog incremental, expected duration for N projects / 1yr, JSIS eventual-consistency handling. |
+| `docs/configuration.md` | Expand `jira` section: `baseUrl`, `projects`, example YAML. |
+| `docs/architecture.md` | Expand: "Jira ingestion" subsection — two-phase pattern, bulk endpoints, custom-field registry. |
+| `CHANGELOG.md` | Entry: `0.3.0 — Jira ingestion`. |
+| `README.md` | Update quickstart to show working `sync --source jira` example. |
+
+---
+
+## Out of Scope (this plan)
+
+- **Deferred to plan 4:** Orchestration when bare `sync` (no `--source`) is invoked; GitHub ↔ Jira user-identity auto-match; metrics engine; HTTP server; `serve` command; business-hours math; deploy-signal resolver; bot filtering in the metric layer.
+- **Deferred to plan 5:** React dashboard; user-identity curation UI.
+- **Not addressed (Jira-side choices worth naming explicitly as v2):**
+  - Webhook receiver (no public endpoint available for local tool).
+  - Hard-delete reconciliation via chunked `id IN (...)` (weekly reconcile — deferred to v2).
+  - OAuth 2.0 (3LO) auth (documented but not implemented).
+  - ADF → plain-text rendering for comment bodies (deferred; comment bodies stored as ADF JSON).
+- **Originally out of scope for the spec (repeated):** Jira Server/DC; Jira Service Management bespoke fields; writes to Jira; user-auth on the web UI.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [ ] AC #1
+- [ ] AC #2
+- [ ] AC #3
+- [ ] AC #4
+- [ ] AC #5
+- [ ] AC #6
+- [ ] AC #7
+- [ ] AC #8
+- [ ] AC #9
+- [ ] AC #10
+- [ ] AC #11
+- [ ] AC #12

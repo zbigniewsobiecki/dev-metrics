@@ -1,0 +1,443 @@
+---
+id: 003
+slug: frontend-visual-excellence
+plan: 2
+plan_slug: primitives
+level: plan
+parent_spec: docs/specs/003-frontend-visual-excellence.md
+depends_on: [1-foundation.md]
+status: done
+---
+
+# 003/2: Primitives — chart wrappers, card polish, empty/error/skeleton patterns, footer voice
+
+> Part 2 of 4 in the 003-frontend-visual-excellence plan. See [parent spec](../../specs/003-frontend-visual-excellence.md).
+
+## Summary
+
+Delivers the cohesive visual layer: a thin chart-primitive wrapper over Recharts (`Chart`, `ChartTooltip`, `ChartLegend`, `ChartAxis`, `ChartGradient`, `useChartReveal`) plus the redesigned shared components (`MetricCard`, `NBadge`, `SpaceBadge`, `PrereqWarning`, `EmptyState`, `ErrorCard`, `Skeleton` family, `Footer`) and the retheming of `Boxplot`. Every primitive consumes the tokens from plan 1; every chart in the app will look like part of the same product once plan 4 wires each page.
+
+After this plan merges (but before plan 3/4), the primitives exist and are unit-tested, but pages still use the old components. Pages don't *break* — the primitives are additive, and the component edits preserve the existing render contract modulo visual refinement (prereq warning is prettier; small-N badge accents the card; etc.). The full cross-page cohesion story completes in plan 4.
+
+**Components delivered:**
+- `web/src/charts/Chart.tsx` (new) — wraps `ResponsiveContainer` with theme-aware defaults and fade-in reveal
+- `web/src/charts/ChartTooltip.tsx` (new) — custom Recharts `content` renderer; adaptive units; percentile + n labels
+- `web/src/charts/ChartLegend.tsx` (new) — styled legend payload renderer
+- `web/src/charts/ChartAxis.tsx` (new) — `ChartXAxis` + `ChartYAxis` with token-driven tick styling
+- `web/src/charts/ChartGradient.tsx` (new) — helper that emits `<defs>` + `<linearGradient>` bound to a token
+- `web/src/charts/chartPalette.ts` (new) — JS-side bridge that reads `--chart-1..6` via `getComputedStyle` for Recharts props that cannot consume CSS vars directly
+- `web/src/charts/useChartReveal.ts` (new) — hook returning props for a one-shot 200ms fade-in; honors `prefers-reduced-motion`
+- `web/src/charts/*.test.tsx` (new) — one test file per module
+- `web/src/components/MetricCard.tsx` (edit) — adds small-N accent strip, prereq-warning prominence, new header rhythm
+- `web/src/components/MetricCard.test.tsx` (edit) — extend for new behavior
+- `web/src/components/NBadge.tsx` (edit) — color-coded pill (red/amber/green), larger click target, tooltip
+- `web/src/components/NBadge.test.tsx` (edit)
+- `web/src/components/SpaceBadge.tsx` (edit) — refined chip; hover reveals full dimension name
+- `web/src/components/SpaceBadge.test.tsx` (edit)
+- `web/src/components/Boxplot.tsx` (edit) — replace `currentColor` blend with explicit token references; tuned median/P85 emphasis color
+- `web/src/components/Boxplot.test.tsx` (edit)
+- `web/src/components/PrereqWarning.tsx` (new) — extracted + redesigned; icon + strong headline + reason + docs link
+- `web/src/components/PrereqWarning.test.tsx` (new)
+- `web/src/components/EmptyState.tsx` (edit) — icon + headline + reason + docs link; consistent card chrome
+- `web/src/components/EmptyState.test.tsx` (edit)
+- `web/src/components/ErrorCard.tsx` (new) — on-brand error card with message + retry button
+- `web/src/components/ErrorCard.test.tsx` (new)
+- `web/src/components/Skeleton.tsx` (new) — `SkeletonLine`, `SkeletonBlock`, `SkeletonCard`, `SkeletonChart`, `SkeletonTable` — all shimmer via a keyframe, reduced-motion disables shimmer
+- `web/src/components/Skeleton.test.tsx` (new)
+- `web/src/components/Footer.tsx` (new) — extracted and redesigned footer with the "No engineer leaderboards. No lone means." voice as first-class design element
+- `web/src/components/Footer.test.tsx` (new)
+- `web/src/components/icons/*.tsx` (new, small) — the hand-rolled SVG icons used by EmptyState, PrereqWarning, ErrorCard, ThemeToggle, Footer (info, warning, error, reset, docs, external-link, brand-mark)
+- `web/src/App.tsx` (edit) — import `Footer` from its own module; render the new brand-mark in the header
+- `docs/design-system.md` (edit) — append "Charts" and "Components" sections
+- `docs/anti-patterns.md` (edit) — append "Visual honesty" section
+- `CHANGELOG.md` (edit) — entry
+
+**Deferred to later plans:**
+- Sidebar navigation, new FilterBar, scope chip row, Radix narrow adoption, scope-options endpoint — plan 3
+- Wiring every page to the new chart primitives and new card/empty/error/skeleton components — plan 4
+- Cross-theme, a11y, perf, anti-pattern audits — plan 4
+
+---
+
+## Spec ACs satisfied by this plan
+
+- **Spec AC #3** (chart cohesion) — **partial** (wrappers built and unit-tested; every chart on every page is wired in plan 4)
+- **Spec AC #4** (custom tooltips with label + value + percentile + n) — **partial** (the `ChartTooltip` component delivers the shape; plan 4 wires it into every chart)
+- **Spec AC #5** (single 200ms fade-in reveal, reduced-motion disables) — **full** (the `useChartReveal` hook and the `Chart` wrapper implement the behavior; plan 4 verifies each usage)
+- **Spec AC #11** (MetricCard polish: prereq prominence, small-N accent strip) — **partial** (MetricCard itself is redesigned here; plan 4 verifies every card across every page)
+- **Spec AC #12** (skeleton loading) — **partial** (skeleton primitives built; plan 4 replaces every "Loading…" string)
+- **Spec AC #13** (EmptyState redesign) — **partial** (component redesigned; plan 4 confirms every empty surface uses it)
+- **Spec AC #14** (error state) — **partial** (`ErrorCard` component delivered; plan 4 wires every query error handler)
+- **Spec AC #16** (anti-leaderboard footer as first-class voice) — **full** (new `Footer` component with design-voice treatment)
+- **Spec AC #19** (anti-pattern audit — badge prominence) — **partial** (this plan elevates n-badge, SPACE, prereq visual prominence; plan 4 runs the final audit)
+
+---
+
+## Depends On
+
+- **Plan 1 (foundation)** — provides the token layer (`tokens.css`), typography (`typography.css`), motion tokens (`motion.css`), focus ring (`reset.css`), and `ThemeProvider`. Every primitive here consumes those tokens.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Chart palette bridge
+
+**Tests first** (`web/src/charts/chartPalette.test.ts`):
+- `readChartColor("chart-1") returns the resolved CSS var value` — mock `getComputedStyle`; assert returned value
+- `chartColorByIndex wraps around the 6-color palette` — `chartColorByIndex(0)` → chart-1, `chartColorByIndex(7)` → chart-2
+- `readChartColor caches within a theme` — repeated calls don't hit `getComputedStyle` twice (with cache-busting when `[data-theme]` changes)
+
+**Implementation** (`web/src/charts/chartPalette.ts`):
+- `export function readChartColor(name: string): string` — reads CSS var via `getComputedStyle(document.documentElement).getPropertyValue('--' + name).trim()`; caches per-theme
+- `export function chartColorByIndex(i: number): string` — `readChartColor('chart-' + ((i % 6) + 1))`
+- `export function useChartPalette(): string[]` — React hook returning `[chart-1, ..., chart-6]`, re-resolves when `[data-theme]` attribute changes (MutationObserver)
+
+### 2. Chart reveal hook
+
+**Tests first** (`web/src/charts/useChartReveal.test.tsx`):
+- `returns props with opacity 0 initially, 1 after 200ms` — render hook; assert start/end states with fake timers
+- `honors prefers-reduced-motion by skipping the reveal` — stub matchMedia; assert opacity starts at 1
+- `reveal fires only once per mount` — re-render; assert no second reveal
+
+**Implementation** (`web/src/charts/useChartReveal.ts`):
+- `export function useChartReveal(): { style: CSSProperties }` — returns `{ style: { opacity, transition } }`; one-shot fade with `setTimeout` to flip opacity after mount
+- Checks `matchMedia('(prefers-reduced-motion: reduce)').matches` and skips reveal
+
+### 3. Chart container
+
+**Tests first** (`web/src/charts/Chart.test.tsx`):
+- `renders its children inside ResponsiveContainer` — stub Recharts' `ResponsiveContainer`; assert children mounted
+- `applies the fade-in style from useChartReveal` — assert opacity transition present
+- `uses default height of 240 when none supplied` — assert resolved height
+- `forwards explicit height prop`
+- `applies accessibilityLayer prop when rendered chart supports it` — contract test
+
+**Implementation** (`web/src/charts/Chart.tsx`):
+- `export function Chart({ children, height = 240 }: ChartProps)` — wraps `ResponsiveContainer`; applies reveal style to a surrounding `<div>`; passes `accessibilityLayer` down where applicable (primarily documentation — individual chart components pass it at usage site)
+
+### 4. ChartTooltip
+
+**Tests first** (`web/src/charts/ChartTooltip.test.tsx`):
+- `renders label, value, and n when all provided` — render with a fake `active + payload + label`; assert DOM text
+- `omits n when not provided`
+- `renders percentile label when payload item has percentile metadata`
+- `formats value with adaptive-unit formatter` — assert formatter called
+- `returns null when inactive` — `active={false}` renders nothing
+- `uses token-driven surface + border (no hex)` — smoke-check of className contract
+
+**Implementation** (`web/src/charts/ChartTooltip.tsx`):
+- `export function ChartTooltip(props: TooltipProps<any, any> & { unit?: Unit; showN?: boolean })` — Recharts-compatible content renderer
+- Renders a `div.chart-tooltip` with rows: `{name}: {formattedValue}{unit}` plus optional `n = {n}` line and optional `{percentile}` tag
+- Styling delivered in `web/src/styles/charts.css` (new, imported by `styles.css`) using tokens
+
+### 5. ChartLegend
+
+**Tests first** (`web/src/charts/ChartLegend.test.tsx`):
+- `renders a swatch per series`
+- `uses palette tokens for swatch colors`
+- `respects label formatter prop`
+
+**Implementation** (`web/src/charts/ChartLegend.tsx`):
+- `export function ChartLegend(props)` — Recharts-compatible `content` renderer; styled via tokens
+
+### 6. ChartAxis
+
+**Tests first** (`web/src/charts/ChartAxis.test.tsx`):
+- `ChartXAxis forwards dataKey and uses token-driven tick styling`
+- `ChartYAxis uses tabular-nums font-variant on ticks`
+- `tickFormatter prop is passed through` — test with a formatter spy
+
+**Implementation** (`web/src/charts/ChartAxis.tsx`):
+- `export function ChartXAxis(props)` and `export function ChartYAxis(props)` — thin wrappers over Recharts `XAxis` / `YAxis` with pre-configured `tick={{ fill: 'var(--color-text-muted)', fontSize: 11, fontFamily: 'var(--font-mono)' }}`, `axisLine={{ stroke: 'var(--color-border)' }}`, `tickLine={false}`, consistent `strokeDasharray` on gridlines via a shared `ChartGrid` component bundled here
+
+### 7. ChartGradient
+
+**Tests first** (`web/src/charts/ChartGradient.test.tsx`):
+- `emits <defs><linearGradient id={id}><stop /><stop /></linearGradient></defs>`
+- `stop colors reference palette tokens`
+- `vertical gradient by default; horizontal when direction="x"`
+
+**Implementation** (`web/src/charts/ChartGradient.tsx`):
+- `export function ChartGradient({ id, tokenName, direction = 'y', fromOpacity = 0.6, toOpacity = 0.05 })` — emits the SVG `<defs>` block; consumed by `<Area fill={`url(#${id})`} />` at usage sites
+
+### 8. Boxplot retheming
+
+**Tests first** (`web/src/components/Boxplot.test.tsx` extend):
+- `whisker uses --color-text-muted token reference` — assert stroke attribute
+- `box fill uses --color-brand token`
+- `emphasised ticks use --color-brand` — assert stroke
+- `non-emphasised ticks use --color-text-muted`
+- `empty-state copy unchanged` — existing test stays green
+
+**Implementation** (`web/src/components/Boxplot.tsx` edit):
+- Replace `stroke="currentColor"` + opacity blend with explicit token references via `stroke="var(--color-text-muted)"` / `"var(--color-brand)"`
+- `fill` on the box rect uses `var(--color-brand)` with `fill-opacity` attribute (not raw mixing)
+- Tick text color uses `var(--color-text)` for emphasised, `var(--color-text-muted)` for others
+- Keep existing SVG structure, tests, and empty-state behavior
+
+### 9. NBadge upgrade
+
+**Tests first** (`web/src/components/NBadge.test.tsx` extend):
+- `renders 'n < 30' with bad-state color class`
+- `renders 'n 30-100' with warn-state color class`
+- `renders 'n ≥ 100' with good-state color class`
+- `has accessible hover/title explanation`
+- `exposes a data-severity attribute consumed by MetricCard accent strip`
+
+**Implementation** (`web/src/components/NBadge.tsx` edit):
+- Keep the severity thresholds (from spec 002) intact
+- Add `data-severity="bad" | "warn" | "good"` attribute for MetricCard's accent strip selector
+- Replace current text-based classes with pill styling (tokens: `--color-bad`/`--color-warn`/`--color-good` for text and a muted background)
+- Tooltip/title attribute carries a one-sentence explanation plus docs link
+
+### 10. SpaceBadge upgrade
+
+**Tests first** (`web/src/components/SpaceBadge.test.tsx` extend):
+- `renders one letter per dimension provided`
+- `hover/title reveals the full dimension name and one-line definition`
+- `uses token-driven chip styling`
+
+**Implementation** (`web/src/components/SpaceBadge.tsx` edit):
+- Token-driven chip backgrounds
+- Per-dimension icon glyph (S/P/A/C/E) rendered as a small badge, grouped in a single chip when multiple
+
+### 11. PrereqWarning extract + redesign
+
+**Tests first** (`web/src/components/PrereqWarning.test.tsx`):
+- `renders headline, reason, and docs link`
+- `renders a warning icon`
+- `is visually prominent (asserts class contract)` — smoke check for `.prereq-warning--strong` or equivalent
+- `supports optional `source` chip for the source system (github/jira/etc.)`
+
+**Implementation** (`web/src/components/PrereqWarning.tsx`):
+- `export interface PrereqWarningProps { reason: string; source?: string; docsHref?: string; }`
+- Renders: icon (alert-triangle), strong headline "Not computable", the reason, a docs link
+- Uses `--color-warn` + `--color-warn-surface` tokens (introduced in plan 1's `tokens.css`)
+- Replaces the inline `<div className="prereq-warning">` blocks in `MetricCard` and `Flow` pages (Flow edits deferred to plan 4; MetricCard edit happens here)
+
+### 12. MetricCard polish
+
+**Tests first** (`web/src/components/MetricCard.test.tsx` extend):
+- `renders small-N accent strip on left border when n < 30` — assert class or data attribute on card
+- `accent strip not rendered when n ≥ 30`
+- `prereq warning replaces body and uses PrereqWarning component`
+- `header rhythm: title + sparkline + badge stack` — assert render order
+- `trendMetricId still renders TrendSparkline` — regression test
+
+**Implementation** (`web/src/components/MetricCard.tsx` edit):
+- Restructure header to follow token-driven rhythm (title → optional sparkline right-aligned → badge row underneath)
+- Add a left-edge accent strip (`::before` pseudo or explicit `<div>`) whose color keys off the `NBadge` severity
+- Replace inline prereq div with `<PrereqWarning>` component
+- Keep all existing props and their semantics (`trendMetricId`, `meta`, etc.)
+
+### 13. EmptyState redesign
+
+**Tests first** (`web/src/components/EmptyState.test.tsx` extend):
+- `renders icon, headline, reason, and docs link`
+- `docs link opens with rel="noreferrer noopener"`
+- `matches card chrome of MetricCard (shared surface token)`
+
+**Implementation** (`web/src/components/EmptyState.tsx` edit):
+- Add `icon` prop (default: info icon) rendered at the top
+- Use the shared card surface styling (matches MetricCard)
+- All text uses typography tokens; icon uses token-driven color
+
+### 14. ErrorCard
+
+**Tests first** (`web/src/components/ErrorCard.test.tsx`):
+- `renders the error message`
+- `renders a retry button that calls the provided onRetry callback`
+- `omits retry button when no callback provided`
+- `uses error-state token colors`
+
+**Implementation** (`web/src/components/ErrorCard.tsx`):
+- `export interface ErrorCardProps { message: string; onRetry?: () => void; title?: string; }`
+- Renders an on-brand card with error icon, title (default: "Something went wrong"), message, optional retry button
+
+### 15. Skeleton family
+
+**Tests first** (`web/src/components/Skeleton.test.tsx`):
+- `SkeletonLine renders with specified width`
+- `SkeletonBlock renders with specified dimensions`
+- `SkeletonCard matches MetricCard dimensions and padding`
+- `SkeletonChart matches chart chrome dimensions`
+- `SkeletonTable renders specified row/column count`
+- `shimmer animation disabled under prefers-reduced-motion`
+
+**Implementation** (`web/src/components/Skeleton.tsx`):
+- `export function SkeletonLine({ width }: { width?: string | number })` — a `<span>` with shimmer keyframe
+- `export function SkeletonBlock({ width, height })` — `<div>` variant
+- `export function SkeletonCard()` — composes line + block to match MetricCard dimensions
+- `export function SkeletonChart({ height })` — composes block at chart dimensions
+- `export function SkeletonTable({ rows, columns })` — composes a grid of SkeletonLines
+- Shimmer keyframe lives in `web/src/styles/skeleton.css` (imported by `styles.css`); reduced-motion disables the shimmer without hiding the skeleton
+
+### 16. Footer with design-voice
+
+**Tests first** (`web/src/components/Footer.test.tsx`):
+- `renders the "No engineer leaderboards. No lone means." line`
+- `renders a link with title attribute pointing to docs/anti-patterns.md`
+- `uses on-brand typography (mono accent on the statement)`
+
+**Implementation** (`web/src/components/Footer.tsx`):
+- Extract the footer block from `App.tsx`
+- Redesign: the statement becomes a small but deliberate typographic treatment — mono font for the two declarative sentences, muted color, subtle top border
+- Remains keyboard-focusable and semantic (`<footer>`, `<a>`)
+
+### 17. Brand mark in header
+
+**Tests first** (`web/src/components/icons/BrandMark.test.tsx`):
+- `renders an inline SVG with role="img" and aria-label`
+
+**Implementation** (`web/src/components/icons/BrandMark.tsx`):
+- A tiny SVG glyph paired with the lowercase `dev-metrics` wordmark
+- Used in `App.tsx` header
+
+### 18. Icon library
+
+**Implementation** (`web/src/components/icons/*.tsx`):
+- `InfoIcon`, `WarningIcon`, `ErrorIcon`, `DocsIcon`, `ExternalLinkIcon`, `BrandMark`, plus theme-toggle sun/moon/monitor glyphs used by `ThemeToggle` (if not already inlined)
+- Each is a minimal stateless React component rendering a single inline SVG; `currentColor` for stroke so tokens drive color at callsite
+- A single barrel file `web/src/components/icons/index.ts` for ergonomic imports
+
+### 19. Chart styles file
+
+**Tests first** (`web/src/styles/charts.test.ts`):
+- `charts.css declares expected class hooks` — regex for `.chart-tooltip`, `.chart-legend`, `.chart-axis-tick`
+
+**Implementation** (`web/src/styles/charts.css`):
+- Styling for `.chart-tooltip` (token-driven surface, border, shadow), `.chart-legend` (inline flex, gap, swatch styling), `.chart-axis-tick` (tabular-nums mono)
+- Imported from `web/src/styles.css` after typography
+
+### 20. Documentation
+
+**Implementation**:
+- `docs/design-system.md` (edit): append
+  - "Charts" section — wrapper primitive contract, palette, tooltip/legend/axis/gradient usage, reveal animation
+  - "Components" section — MetricCard structure, NBadge severity, SpaceBadge, PrereqWarning, EmptyState, ErrorCard, Skeleton family, Footer voice
+- `docs/anti-patterns.md` (edit): append "Visual honesty" section — why n-badge prominence, prereq-warning visual weight, and the footer voice are part of the anti-pattern stance (Grafana looks objective but hides prereqs; we make them first-class)
+- `CHANGELOG.md` (edit): append under `Unreleased → Added` (this plan's row): chart primitive wrappers (Chart/Tooltip/Legend/Axis/Gradient), MetricCard polish with small-N accent, PrereqWarning/ErrorCard/Skeleton family, redesigned EmptyState, redesigned Footer, brand mark
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `chartPalette.test.ts` — 3 tests
+- [ ] `useChartReveal.test.tsx` — 3 tests
+- [ ] `Chart.test.tsx` — 5 tests
+- [ ] `ChartTooltip.test.tsx` — 6 tests
+- [ ] `ChartLegend.test.tsx` — 3 tests
+- [ ] `ChartAxis.test.tsx` — 3 tests
+- [ ] `ChartGradient.test.tsx` — 3 tests
+- [ ] `Boxplot.test.tsx` (extend) — 5 added tests
+- [ ] `NBadge.test.tsx` (extend) — 5 added tests
+- [ ] `SpaceBadge.test.tsx` (extend) — 3 added tests
+- [ ] `PrereqWarning.test.tsx` — 4 tests
+- [ ] `MetricCard.test.tsx` (extend) — 5 added tests
+- [ ] `EmptyState.test.tsx` (extend) — 3 added tests
+- [ ] `ErrorCard.test.tsx` — 4 tests
+- [ ] `Skeleton.test.tsx` — 6 tests
+- [ ] `Footer.test.tsx` — 3 tests
+- [ ] `BrandMark.test.tsx` — 1 test
+- [ ] `charts.test.ts` (styles contract) — 1 test
+
+### Integration tests
+- [ ] Storybook-style composition smoke (optional, no Storybook dep) — a test file renders each primitive under both themes and asserts no errors
+
+### Acceptance tests
+- [ ] Manual: Boxplot renders correctly in both themes (no raw `currentColor` bleed)
+- [ ] Manual: MetricCard with `n = 10` shows red accent strip
+- [ ] Manual: PrereqWarning inside MetricCard is visually stronger than the old yellow box
+
+**Total: ~58 tests**
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `<Chart>` wraps `ResponsiveContainer` and applies a one-shot fade-in reveal; reveal is disabled under `prefers-reduced-motion`; verified by `Chart.test.tsx` + `useChartReveal.test.tsx`.
+2. `<ChartTooltip>` renders label, value (via adaptive-unit formatter from existing `util/formatDuration`), optional percentile tag, and optional `n = {n}` line; returns null when inactive.
+3. `<ChartLegend>`, `<ChartXAxis>`, `<ChartYAxis>`, and `<ChartGradient>` exist as thin Recharts wrappers with token-driven styling.
+4. Chart palette is resolvable from JS via `chartColorByIndex` / `useChartPalette`; palette re-resolves when `[data-theme]` changes.
+5. `Boxplot` uses explicit token references for every stroke/fill; no `currentColor` opacity-mixing remains; existing tests stay green.
+6. `MetricCard` renders a left-edge accent strip whose color keys off `NBadge` severity (red for n<30, amber for 30-100, green for ≥100); absent when no sampleN provided.
+7. `MetricCard` prereq-failure branch renders `<PrereqWarning>` instead of the prior inline div; the warning is visually stronger (icon + strong headline + reason + docs link).
+8. `EmptyState` renders an icon + headline + reason + docs link using shared card chrome.
+9. `ErrorCard` renders the error message, a title, and a retry button when an `onRetry` callback is supplied.
+10. `Skeleton` family (`SkeletonLine`, `SkeletonBlock`, `SkeletonCard`, `SkeletonChart`, `SkeletonTable`) exist with shimmer animation; shimmer disabled under reduced-motion.
+11. `Footer` component exists in its own module; renders the "No engineer leaderboards. No lone means." line with on-brand typography and links to `docs/anti-patterns.md` via `title` attribute.
+12. `BrandMark` component exists and is rendered in the `App.tsx` header.
+13. `docs/design-system.md` has new "Charts" and "Components" sections.
+14. `docs/anti-patterns.md` has a new "Visual honesty" section.
+15. `CHANGELOG.md` has an entry for this plan.
+16. All new and modified code has corresponding tests.
+17. `pnpm --filter @dev-metrics/web test` passes.
+18. `pnpm --filter @dev-metrics/web build` passes.
+19. `pnpm biome check` passes.
+
+**Partial-state criterion:**
+- Pages still use the old `Recharts` components directly (not the new `Chart*` wrappers) until plan 4 wires them. The primitives coexist with the old code; pages do not break. `MetricCard`, `Boxplot`, `EmptyState`, `NBadge`, `SpaceBadge`, and `PrereqWarning` consumers across all pages render immediately with the new visual treatments because the component edits preserve the public API. `ErrorCard` and `Skeleton` are unreferenced by pages until plan 4 — that is expected.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/design-system.md` | **Edit**. Append "Charts" section: primitive contract, palette bridge, tooltip/legend/axis/gradient usage, reveal animation. Append "Components" section: MetricCard structure with small-N accent strip, NBadge severity colors, SpaceBadge, PrereqWarning visual prominence rationale, EmptyState pattern, ErrorCard pattern, Skeleton family usage, Footer design voice. |
+| `docs/anti-patterns.md` | **Edit**. Append "Visual honesty" section: why n-badge prominence, prereq-warning visual weight, and the footer voice are load-bearing to the anti-pattern stance. |
+| `CHANGELOG.md` | **Edit**. Append entry for plan 2 work. |
+
+---
+
+## Out of Scope (this plan)
+
+Deferred to later plans in this spec:
+- Sidebar navigation — plan 3
+- New FilterBar + popovers + date presets + segmented controls — plan 3
+- Scope chip row — plan 3
+- Radix UI narrow adoption — plan 3
+- `/api/scope/options` enumeration endpoint — plan 3
+- Page-by-page wiring of new `Chart*` primitives into every chart — plan 4
+- Page-by-page wiring of `Skeleton*` into every loading state — plan 4
+- Page-by-page wiring of redesigned `EmptyState` and `ErrorCard` into every empty/error surface — plan 4
+- Cross-theme audit, WCAG AA audit, FCP perf audit, anti-pattern audit — plan 4
+- README screenshot refresh — plan 4
+
+Originally out of scope for the spec (carried over):
+- New metrics, new ingestion, new metric data, new routes.
+- Per-engineer dashboards, leaderboards.
+- Command palette; saved filter presets.
+- Slack, alerts, reports, export-to-PDF.
+- SSO, auth, multi-tenant.
+- Mobile-first layouts; i18n.
+- Replacing Recharts; Tailwind migration; framer-motion.
+- User-facing theme editor.
+- Animation on numbers.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 (Chart wrapper + reveal)
+- [x] AC #2 (ChartTooltip shape)
+- [x] AC #3 (ChartLegend/Axis/Gradient)
+- [x] AC #4 (chartPalette bridge)
+- [x] AC #5 (Boxplot retheming)
+- [x] AC #6 (MetricCard accent strip)
+- [x] AC #7 (MetricCard uses PrereqWarning)
+- [x] AC #8 (EmptyState redesign)
+- [x] AC #9 (ErrorCard)
+- [x] AC #10 (Skeleton family)
+- [x] AC #11 (Footer voice)
+- [x] AC #12 (BrandMark in header)
+- [x] AC #13 (design-system.md Charts + Components sections)
+- [x] AC #14 (anti-patterns.md Visual honesty)
+- [x] AC #15 (CHANGELOG entry)
+- [x] AC #16 (tests cover all new code)
+- [x] AC #17 (web tests pass)
+- [x] AC #18 (web build passes)
+- [x] AC #19 (biome check passes)

@@ -1,0 +1,166 @@
+/*
+ * App shell layout — sidebar + main column grid. Replaces the prior
+ * header-over-content stack. Sidebar is fixed-width on desktop, collapses
+ * to an icons-only strip on narrow viewports via [data-collapsed].
+ */
+
+:root {
+  --sidebar-width: 208px;
+  --sidebar-width-collapsed: 52px;
+  --app-max-width: 1400px;
+  --app-padding-x: 24px;
+}
+
+.app-shell {
+  display: grid;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  min-height: 100vh;
+  transition: grid-template-columns var(--motion-duration-normal) var(--motion-ease-out);
+}
+
+.app-shell:has(.sidebar[data-collapsed='true']) {
+  grid-template-columns: var(--sidebar-width-collapsed) minmax(0, 1fr);
+}
+
+.app-shell__main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 100vh;
+  padding: 0 var(--app-padding-x) 48px;
+  max-width: var(--app-max-width);
+  width: 100%;
+  margin: 0 auto;
+}
+
+/*
+ * Sidebar chrome.
+ */
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  border-right: 1px solid var(--color-border);
+  background: var(--color-surface-raised);
+  padding: 16px 0;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+}
+
+.sidebar__brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 18px 14px;
+  color: var(--color-brand);
+  font-weight: var(--font-weight-bold);
+  font-size: var(--font-size-lg);
+  letter-spacing: -0.01em;
+  border-bottom: 1px solid var(--color-border);
+  margin-bottom: 8px;
+}
+
+.sidebar__brand-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: opacity var(--motion-duration-normal) var(--motion-ease-out);
+}
+
+.sidebar[data-collapsed='true'] .sidebar__brand-label {
+  opacity: 0;
+  pointer-events: none;
+  width: 0;
+}
+
+.sidebar__nav {
+  flex: 1;
+}
+
+.sidebar__list {
+  list-style: none;
+  margin: 0;
+  padding: 0 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sidebar__link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-md);
+  white-space: nowrap;
+  overflow: hidden;
+  text-decoration: none;
+  position: relative;
+  transition:
+    color var(--motion-duration-fast) var(--motion-ease-out),
+    background var(--motion-duration-fast) var(--motion-ease-out);
+}
+
+.sidebar__link:hover {
+  color: var(--color-text);
+  background: var(--color-surface-sunken);
+}
+
+.sidebar__link--active {
+  color: var(--color-brand);
+  background: var(--color-brand-subtle);
+  font-weight: var(--font-weight-medium);
+}
+
+.sidebar__link-icon {
+  display: inline-flex;
+  align-items: center;
+  color: currentColor;
+  flex-shrink: 0;
+}
+
+.sidebar__link-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: opacity var(--motion-duration-normal) var(--motion-ease-out);
+}
+
+.sidebar[data-collapsed='true'] .sidebar__link-label {
+  opacity: 0;
+  pointer-events: none;
+  width: 0;
+}
+
+.sidebar__collapse {
+  margin: 12px 12px 0;
+  background: transparent;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  height: 28px;
+  font-size: var(--font-size-md);
+  transition:
+    color var(--motion-duration-fast) var(--motion-ease-out),
+    border-color var(--motion-duration-fast) var(--motion-ease-out);
+}
+.sidebar__collapse:hover {
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+}
+
+@media (max-width: 720px) {
+  .app-shell {
+    grid-template-columns: var(--sidebar-width-collapsed) minmax(0, 1fr);
+  }
+  .sidebar__link-label {
+    opacity: 0;
+    width: 0;
+    pointer-events: none;
+  }
+}

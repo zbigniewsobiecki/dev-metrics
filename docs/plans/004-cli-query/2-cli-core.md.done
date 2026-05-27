@@ -1,0 +1,333 @@
+---
+id: 004
+slug: cli-query
+plan: 2
+plan_slug: cli-core
+level: plan
+parent_spec: docs/specs/004-cli-query.md
+depends_on: []
+status: done
+---
+
+# 004/2: CLI primitives — formatters, filter parser, exit codes, new deps
+
+> Part 2 of 3 in the 004-cli-query plan. See [parent spec](../../specs/004-cli-query.md).
+
+## Summary
+
+Build the foundational primitives the CLI commands will compose in plan 3. This plan is independent of plan 1 — it touches only `src/cli/query/*` and adds two new dependencies (`chalk`, `cli-table3`). No existing code is modified; no user-visible behavior changes.
+
+What ships in this plan is **dormant code**: formatters that render envelopes, a filter parser that assembles a `MetricScope` from commander flags + env vars + a small relative-date DSL, TTY/color detection helpers, and an exit-code enum. None of these are wired into commander yet. Plan 3 takes these building blocks and assembles the 8 subcommands.
+
+Separating this plan from plan 3 buys two things: (1) the primitives are tested in isolation without needing fixture subcommand state; (2) plan 3's PR stays focused on the user-facing surface and docs, not on formatter edge cases.
+
+**Components delivered:**
+- `src/cli/query/formatters/json.ts` — serialize envelope verbatim to stdout.
+- `src/cli/query/formatters/table.ts` — render envelope as a pretty table using `cli-table3`.
+- `src/cli/query/formatters/csv.ts` — emit tabular data (distributions, series, lists) as CSV.
+- `src/cli/query/formatters/duration.ts` — format seconds → `d/h/m/s` pretty string.
+- `src/cli/query/formatters/n-badge.ts` — render n-badge Unicode (🟢/🟡/🔴) or ASCII (`OK`/`!`/`!!`) based on locale.
+- `src/cli/query/formatters/space-badge.ts` — render SPACE-dimension letters inline (`S·P·A·C·E`).
+- `src/cli/query/output-target.ts` — `detectFormat()`, `shouldUseColor()`, `shouldUseUnicode()`.
+- `src/cli/query/filters.ts` — `parseCliFilters(opts, env)` producing a `MetricScope`.
+- `src/cli/query/date-dsl.ts` — `parseRelativeDate('30d' | '2w' | '3m' | ISO8601)` → ISO8601 string.
+- `src/cli/query/exit-codes.ts` — enum: `Success=0`, `UnexpectedError=1`, `Misuse=2`, `PrereqMissing=3`, `NotInitialized=4`.
+- `package.json` — add `chalk` + `cli-table3` as runtime deps.
+
+**Deferred to later plans in this spec:**
+- Plan 3: commander registration, subcommand implementations, per-metric `--help`, all user-facing docs.
+
+---
+
+## Spec ACs satisfied by this plan
+
+Partial-chain contributions only. Plan 3 completes each when it wires the consumer.
+
+- Spec AC #3 (TTY-aware default format) — **partial**: `detectFormat()` determines table-vs-JSON based on `process.stdout.isTTY`. Plan 3 wires it into each subcommand.
+- Spec AC #4 (`--json`/`--table`/`--csv` overrides) — **partial**: the three formatter modules exist and are independently invocable. Plan 3 wires commander flags to switch between them.
+- Spec AC #5 (filter flags match server 1:1) — **partial**: `parseCliFilters` produces the same `MetricScope` shape `parseFilters` produces. Plan 3 wires commander options.
+- Spec AC #6 (30d/now defaults + env overrides) — **partial**: `parseCliFilters` handles defaulting and env-var precedence. Plan 3 wires it.
+- Spec AC #14 (exit codes) — **partial**: enum exists. Plan 3 uses it in every command.
+- Spec AC #15 (n-badge preserved) — **partial**: `n-badge.ts` formatter exists. Plan 3 calls it during rendering.
+- Spec AC #16 (prereq warnings on stderr) — **partial**: `table.ts` and `json.ts` accept a `stderrSink` for prereq messages so stdout stays clean. Plan 3 passes the sink through.
+- Spec AC #18 (color only when TTY+!NO_COLOR) — **partial**: `shouldUseColor()` encodes the check. Plan 3 uses it when choosing styled-vs-plain output.
+
+---
+
+## Depends On
+
+- Nothing. This plan is Layer 0 (parallel with plan 1).
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Add dependencies
+
+**Tests first:** none — dep installation is verified implicitly by the formatter tests that import them.
+
+**Implementation:**
+- `package.json`: add `"chalk": "^5.x"` and `"cli-table3": "^0.6.x"` to `dependencies`. Both are already-vetted, tiny, zero-native-code deps.
+- Run `pnpm install` to update the lockfile.
+
+### 2. Duration formatter
+
+**Tests first** (`src/cli/query/formatters/duration.test.ts`):
+- `formatDuration(0)` → `'0s'`.
+- `formatDuration(45)` → `'45s'`.
+- `formatDuration(600)` → `'10m'`.
+- `formatDuration(3600)` → `'1h'`.
+- `formatDuration(4800)` → `'1h20m'`.
+- `formatDuration(86400)` → `'1d'`.
+- `formatDuration(90000)` → `'1d1h'`.
+- `formatDuration(90045)` → `'1d1h'` (seconds elided once we're past an hour — largest two units max).
+- `formatDuration(null)` → `'—'`.
+
+**Implementation** (`src/cli/query/formatters/duration.ts`):
+- Function signature: `export function formatDuration(seconds: number | null | undefined): string`.
+- Algorithm: compute `d/h/m/s` components. Emit the two largest non-zero units; for sub-minute, show `Ns` only. Return `'—'` for null/undefined.
+
+### 3. n-badge formatter
+
+**Tests first** (`src/cli/query/formatters/n-badge.test.ts`):
+- `formatNBadge(5, { unicode: true, color: true })` — returns a string containing `'5'` and a red Unicode circle.
+- `formatNBadge(47, { unicode: true, color: true })` — contains `'47'` and an amber Unicode circle.
+- `formatNBadge(150, { unicode: true, color: true })` — contains `'150'` and a green Unicode circle.
+- `formatNBadge(5, { unicode: false, color: false })` — returns `'n=5 !!'` (ASCII fallback, no ANSI).
+- `formatNBadge(47, { unicode: false, color: false })` — returns `'n=47 !'`.
+- `formatNBadge(150, { unicode: false, color: false })` — returns `'n=150 OK'`.
+- `formatNBadge(0, { unicode: true, color: false })` — handles zero-sample; no crash.
+
+**Implementation** (`src/cli/query/formatters/n-badge.ts`):
+- Signature: `export function formatNBadge(n: number, opts: { unicode: boolean; color: boolean }): string`.
+- Thresholds: `<30` red, `30-100` amber, `≥100` green.
+- Unicode: `🟢` / `🟡` / `🔴`. ASCII: `OK` / `!` / `!!`.
+- When `opts.color`: wrap with `chalk.red()` / `chalk.yellow()` / `chalk.green()`.
+
+### 4. SPACE-badge formatter
+
+**Tests first** (`src/cli/query/formatters/space-badge.test.ts`):
+- `formatSpaceBadge(['E'])` → `'E'`.
+- `formatSpaceBadge(['S', 'P'])` → `'S·P'`.
+- `formatSpaceBadge(['E', 'C', 'A'])` → `'E·C·A'` (preserves input order; no sort).
+- `formatSpaceBadge([])` → `''`.
+
+**Implementation** (`src/cli/query/formatters/space-badge.ts`):
+- Signature: `export function formatSpaceBadge(dims: SpaceDimension[]): string`.
+- Body: `dims.join('·')`.
+
+### 5. Output-target detection
+
+**Tests first** (`src/cli/query/output-target.test.ts`):
+- `detectFormat({ tty: true, explicit: undefined })` → `'table'`.
+- `detectFormat({ tty: false, explicit: undefined })` → `'json'`.
+- `detectFormat({ tty: true, explicit: 'json' })` → `'json'`.
+- `detectFormat({ tty: false, explicit: 'table' })` → `'table'`.
+- `detectFormat({ tty: true, explicit: 'csv' })` → `'csv'`.
+- `shouldUseColor({ tty: true, noColor: false })` → `true`.
+- `shouldUseColor({ tty: false, noColor: false })` → `false`.
+- `shouldUseColor({ tty: true, noColor: true })` → `false`.
+- `shouldUseUnicode({ lang: 'en_US.UTF-8' })` → `true`.
+- `shouldUseUnicode({ lang: 'C' })` → `false`.
+- `shouldUseUnicode({ lang: undefined, lcAll: 'en_US.UTF-8' })` → `true`.
+- `shouldUseUnicode({ lang: undefined, lcAll: undefined })` → `false` (conservative fallback).
+
+**Implementation** (`src/cli/query/output-target.ts`):
+- `export type OutputFormat = 'json' | 'table' | 'csv';`
+- `export function detectFormat(opts: { tty: boolean; explicit?: OutputFormat }): OutputFormat`.
+- `export function shouldUseColor(opts: { tty: boolean; noColor: boolean }): boolean`.
+- `export function shouldUseUnicode(opts: { lang?: string; lcAll?: string }): boolean` — checks for `/utf-?8/i` match.
+
+### 6. JSON formatter
+
+**Tests first** (`src/cli/query/formatters/json.test.ts`):
+- `formatJson({ data: { a: 1 }, meta: { m: 2 } })` → `JSON.stringify({ data: { a: 1 }, meta: { m: 2 } }, null, 2)`.
+- Envelope-shape assertion: the JSON output of a `runDora`-style envelope is byte-identical to `JSON.stringify(envelope, null, 2)`.
+
+**Implementation** (`src/cli/query/formatters/json.ts`):
+- `export function formatJson(envelope: unknown): string` — returns `JSON.stringify(envelope, null, 2)`.
+- Trivial, but centralising gives a single place to change indentation / key-order rules later.
+
+### 7. Table formatter
+
+**Tests first** (`src/cli/query/formatters/table.test.ts`):
+- `formatTable(distributionEnvelope, opts)` — renders one line-per-distribution: `pr_cycle_pickup  n=47 🟡  min=60s  p50=10m  p85=35m  p95=1h20m`.
+- `formatTable(doraEnvelope, opts)` — renders multi-row table with DF, LT, CFR, MTTR.
+- `formatTable(listEnvelope, opts)` — renders 4-column metric catalog (ID, category, SPACE, definition).
+- `formatTable(trendEnvelope, opts)` — renders `weekStart | value` rows.
+- With `opts.color: false` and `opts.unicode: false` — no ANSI, ASCII n-badge.
+- Prereq warning appears NOT in the returned string but on `opts.stderrSink` (spy).
+
+**Implementation** (`src/cli/query/formatters/table.ts`):
+- Dispatcher function `formatTable(envelope, opts)` that branches by envelope shape (distribution vs DORA vs list vs trend vs drill-through).
+- Distribution rendering: one `cli-table3` row with columns `metric | n-badge | min | p50 | p85 | p95 | max`; durations formatted via `formatDuration`.
+- DORA rendering: 4 rows (one per sub-metric), columns `metric | value | unit | n-badge | SPACE`.
+- List rendering (catalog): columns `ID | category | SPACE | definition`; truncate long definitions.
+- Trend rendering: columns `weekStart | value`.
+- Drill-through rendering: key-value pairs, one per line.
+- Prereq handling: if envelope has `meta.prereq.ok === false`, write the reason to `opts.stderrSink` (not stdout).
+
+Implementation detail: this is the largest file in the plan (~150 lines + ~100 test lines). Keep per-shape renderers in internal helper functions inside this file; don't split into separate modules — the branching fits in one place.
+
+### 8. CSV formatter
+
+**Tests first** (`src/cli/query/formatters/csv.test.ts`):
+- `formatCsv(distributionEnvelope)` — emits header `metric,n,min,p50,p85,p95,max` + one data row.
+- `formatCsv(trendEnvelope)` — emits `weekStart,value` header + data rows.
+- `formatCsv(listEnvelope)` — emits `id,category,space,definition` header + rows; escapes commas/quotes in definitions per RFC 4180.
+- Empty list produces header-only output.
+
+**Implementation** (`src/cli/query/formatters/csv.ts`):
+- Hand-rolled CSV writer (simple enough; adding `csv-stringify` is overkill). Implements RFC-4180 quoting: wrap in `"`, double internal `"`.
+
+### 9. Date-DSL parser
+
+**Tests first** (`src/cli/query/date-dsl.test.ts`):
+- `parseRelativeDate('30d', refDate)` — returns ISO8601 30 days before `refDate`.
+- `parseRelativeDate('2w', refDate)` — returns ISO8601 14 days before.
+- `parseRelativeDate('3m', refDate)` — returns ISO8601 3 months before.
+- `parseRelativeDate('2026-03-01', refDate)` — returns the input as-is (already ISO8601 date).
+- `parseRelativeDate('2026-03-01T12:00:00.000Z', refDate)` — returns the input as-is.
+- `parseRelativeDate('invalid', refDate)` — throws a descriptive error (caller maps to exit code 2 / misuse).
+- `parseRelativeDate('0d', refDate)` — returns `refDate` in ISO8601.
+
+**Implementation** (`src/cli/query/date-dsl.ts`):
+- Signature: `export function parseRelativeDate(input: string, ref: Date = new Date()): string`.
+- Regex: `/^(\d+)([dwmy])$/` → `date-fns` `subDays` / `subWeeks` / `subMonths` / `subYears`.
+- ISO8601 detection: if input matches `/^\d{4}-\d{2}-\d{2}(T|$)/`, return as-is (validated).
+- Otherwise throw `new Error(\`Unparseable date: ${input}\`)`.
+
+### 10. CLI filter parser
+
+**Tests first** (`src/cli/query/filters.test.ts`):
+- `parseCliFilters({}, {})` — returns `{ from: <30 days ago ISO>, to: <now ISO> }`, no optional fields.
+- `parseCliFilters({ from: '7d' }, {})` — returns `{ from: <7 days ago ISO>, to: <now ISO> }`.
+- `parseCliFilters({ from: '2026-03-01', to: '2026-04-01' }, {})` — from/to preserved.
+- `parseCliFilters({}, { DEV_METRICS_FROM: '14d' })` — env default honored.
+- `parseCliFilters({ from: '2026-03-01' }, { DEV_METRICS_FROM: '14d' })` — explicit flag beats env.
+- `parseCliFilters({ repos: 'a/b,c/d' }, {})` — CSV split into `['a/b','c/d']`.
+- `parseCliFilters({}, { DEV_METRICS_REPOS: 'x/y' })` — env overrides default.
+- `parseCliFilters({ includeBots: true, businessHours: true }, {})` — booleans preserved.
+- `parseCliFilters({ boardId: 42 }, {})` — number preserved.
+- `parseCliFilters({ team: 'platform' }, {})` — team preserved.
+- `parseCliFilters({ from: 'notadate' }, {})` — throws (misuse).
+
+**Implementation** (`src/cli/query/filters.ts`):
+- Signature: `export function parseCliFilters(opts: CliFilterOpts, env: NodeJS.ProcessEnv): MetricScope`.
+- Precedence: explicit flag > env var > default.
+- Env-var names: `DEV_METRICS_FROM`, `DEV_METRICS_TO`, `DEV_METRICS_REPOS`, `DEV_METRICS_JIRA_PROJECTS`, `DEV_METRICS_TEAM`, `DEV_METRICS_INCLUDE_BOTS`, `DEV_METRICS_BUSINESS_HOURS`, `DEV_METRICS_BOARD_ID`.
+- Defaults: `from = parseRelativeDate('30d')`, `to = new Date().toISOString()`.
+- Date resolution via `parseRelativeDate`.
+- CSV splitting for repos / jira-projects.
+- Boolean coercion for includeBots / businessHours.
+- Number coercion for boardId.
+- Final result shape: `MetricScope` from `../../metrics/scope.js` — identical to what the server-side `parseFilters` produces.
+
+### 11. Exit-code enum
+
+**Tests first** (`src/cli/query/exit-codes.test.ts`):
+- `ExitCode.Success === 0`.
+- `ExitCode.UnexpectedError === 1`.
+- `ExitCode.Misuse === 2`.
+- `ExitCode.PrereqMissing === 3`.
+- `ExitCode.NotInitialized === 4`.
+
+**Implementation** (`src/cli/query/exit-codes.ts`):
+- `export const ExitCode = { Success: 0, UnexpectedError: 1, Misuse: 2, PrereqMissing: 3, NotInitialized: 4 } as const;`
+- `export type ExitCodeValue = typeof ExitCode[keyof typeof ExitCode];`
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/cli/query/formatters/duration.test.ts` — 9 tests.
+- [ ] `src/cli/query/formatters/n-badge.test.ts` — 7 tests.
+- [ ] `src/cli/query/formatters/space-badge.test.ts` — 4 tests.
+- [ ] `src/cli/query/output-target.test.ts` — 12 tests.
+- [ ] `src/cli/query/formatters/json.test.ts` — 2 tests.
+- [ ] `src/cli/query/formatters/table.test.ts` — 6 tests.
+- [ ] `src/cli/query/formatters/csv.test.ts` — 4 tests.
+- [ ] `src/cli/query/date-dsl.test.ts` — 7 tests.
+- [ ] `src/cli/query/filters.test.ts` — 11 tests.
+- [ ] `src/cli/query/exit-codes.test.ts` — 5 tests.
+
+Total new unit tests: **~67**.
+
+### Integration tests
+- None in this plan. Integration happens in plan 3 (commander + full command flow).
+
+### Acceptance tests
+- [ ] `pnpm test:run` green (all new tests pass).
+- [ ] `pnpm typecheck` green.
+- [ ] `pnpm lint` green.
+- [ ] `pnpm build` green.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `chalk` and `cli-table3` are declared in `package.json` dependencies and resolve at import time.
+2. `formatDuration(seconds)` renders durations in `d/h/m/s` and returns `'—'` for null/undefined.
+3. `formatNBadge(n, opts)` renders red/amber/green by threshold (<30 / 30–100 / ≥100) with Unicode or ASCII fallback.
+4. `detectFormat(opts)` returns `'table'` for a TTY, `'json'` when piped, and honors explicit overrides.
+5. `shouldUseColor(opts)` is `false` unless `opts.tty && !opts.noColor`.
+6. `shouldUseUnicode(opts)` is `true` only when `LANG` or `LC_ALL` includes UTF-8.
+7. `formatJson(envelope)` returns `JSON.stringify(envelope, null, 2)`.
+8. `formatTable(envelope, opts)` renders a readable table for distribution, DORA, list, trend, and drill-through envelopes; prereq warnings go to `opts.stderrSink`, not the returned string.
+9. `formatCsv(envelope)` emits RFC-4180 CSV for tabular envelopes.
+10. `parseRelativeDate('30d' | '2w' | '3m' | ISO8601)` returns an ISO8601 string; invalid input throws.
+11. `parseCliFilters(opts, env)` applies precedence flag > env > default, resolves relative dates, and returns a valid `MetricScope`.
+12. `ExitCode` enum exposes the 5 codes specified in spec AC #14.
+13. All new code has corresponding tests.
+14. `pnpm build` passes.
+15. `pnpm test:run` passes.
+16. `pnpm lint` passes.
+17. All documentation listed in Documentation Impact has been updated.
+
+**Partial-state criterion (ships dormant code):**
+- Formatters, parser, and exit-code enum exist in `src/cli/query/*` with no commander consumer yet. Modules are importable and fully unit-tested in isolation.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `CHANGELOG.md` | Add `### Added (spec 004 plan 2 — cli-core)` entry under `[Unreleased]` noting the new `src/cli/query/*` primitives, `chalk` + `cli-table3` deps, and the fact that they're dormant until plan 3 wires commander. |
+
+No user-facing doc updates in this plan (they land in plan 3 alongside the visible commands).
+
+---
+
+## Out of Scope (this plan)
+
+- Commander subcommand registration (plan 3).
+- Any subcommand implementation (plan 3).
+- Per-metric `--help` generation (plan 3).
+- Anti-pattern guardrail test (plan 3).
+- README / metrics / architecture / anti-patterns doc updates (plan 3).
+- Refactor of `src/server/` (plan 1, independent of this plan).
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 — `chalk@5.6.2` + `cli-table3@0.6.5` in `package.json` dependencies
+- [x] AC #2 — `formatDuration` — 9/9 tests green (d/h/m/s + null → em-dash)
+- [x] AC #3 — `formatNBadge` — 7/7 tests green (red/amber/green thresholds, unicode + ASCII fallback)
+- [x] AC #4 — `detectFormat` — 5/5 tests green (TTY→table, pipe→json, explicit overrides)
+- [x] AC #5 — `shouldUseColor` — 3/3 tests green (only TTY && !noColor)
+- [x] AC #6 — `shouldUseUnicode` — 4/4 tests green (LANG+LC_ALL UTF-8 detection)
+- [x] AC #7 — `formatJson` — 2/2 tests green (byte-identical to `JSON.stringify(…, null, 2)`)
+- [x] AC #8 — `formatTable` — 6/6 tests green (distribution/DORA/list/trend renders; prereq → stderrSink)
+- [x] AC #9 — `formatCsv` — 4/4 tests green (RFC-4180 quoting, empty → header-only)
+- [x] AC #10 — `parseRelativeDate` — 7/7 tests green (Nd/Nw/Nm/Ny + ISO8601; UTC arithmetic dodges DST drift)
+- [x] AC #11 — `parseCliFilters` — 11/11 tests green (flag > env > default precedence; produces valid `MetricScope`)
+- [x] AC #12 — `ExitCode` enum — 5/5 tests green (Success/UnexpectedError/Misuse/PrereqMissing/NotInitialized)
+- [x] AC #13 — every new source file has a paired `*.test.ts`
+- [x] AC #14 — `pnpm build` passes
+- [x] AC #15 — `pnpm test` passes (55 server test files / 322 passed + 1 skipped; 51 web test files / 304 passed — 626 tests total)
+- [x] AC #16 — `pnpm lint` passes (biome check clean on 151 files)
+- [x] AC #17 — CHANGELOG `[Unreleased]` "Added (spec 004 plan 2 — cli-core)" entry present

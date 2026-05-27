@@ -1,0 +1,192 @@
+---
+id: 006
+slug: flow-efficiency-config-driven
+plan: 3
+plan_slug: docs-and-example
+level: plan
+parent_spec: docs/specs/006-flow-efficiency-config-driven.md
+depends_on: [2-classifier-and-compute.md]
+status: done
+---
+
+# 006/3: Documentation + shipping example config
+
+> Part 3 of 3 in the `006-flow-efficiency-config-driven` plan. See [parent spec](../../specs/006-flow-efficiency-config-driven.md).
+
+## Summary
+
+The feature is code-complete after plan 2. This plan makes it describable, discoverable, and adoptable by the next project that installs `dev-metrics`.
+
+Three concerns are handled.
+
+First, every doc file listed in the spec's high-level Documentation Impact is expanded to concrete per-file edits. `docs/metrics.md` gets a rewritten `flow_efficiency` entry that covers the computed scalar, the five-category breakdown, the internal-only companion, the no-config fallback, and the unclassified-status surfacing behaviour. `docs/configuration.md` gains an `gateKind` subsection under `flow.columnRoles`. `docs/anti-patterns.md` gets a dated audit-log entry reinforcing that flow efficiency is a work-item-level metric and never a per-engineer one. `docs/architecture.md`'s metrics-layer diagram is updated to reflect that `walkStatusHistory` is a shared primitive used by both CFD and flow efficiency.
+
+Second, `dev-metrics.config.example.yaml` grows a worked example that demonstrates all five `gateKind` buckets using regex patterns matching common Jira workflow conventions. The example contains **no status name drawn from any specific customer's workflow** — it uses generic terms (`code review|in review|cr$`, `qa|testing|verification`, `ready to release|awaiting deploy|accepted`, `on.?hold|blocked|waiting on (client|vendor|partner)`). Each block carries a `rationale` string so new operators reading the file understand the intent of every rule.
+
+Third, `README.md` gains a one-line mention under the metrics bullet list that `flow_efficiency` is now computed, with a pointer to `docs/metrics.md` and `docs/configuration.md`. The CHANGELOG entry for this plan records the documentation rollup.
+
+**Components delivered:**
+- `docs/metrics.md` — rewritten `flow_efficiency` entry
+- `docs/configuration.md` — new `gateKind` subsection
+- `docs/anti-patterns.md` — dated audit entry on the workflow-level stance
+- `docs/architecture.md` — updated metrics-layer diagram with the shared walker primitive
+- `dev-metrics.config.example.yaml` — five-category demonstration block with generic patterns
+- `README.md` — one-line update
+- `CHANGELOG.md` — entry consolidating the docs / example roll-up
+
+**Deferred to later plans in this spec:**
+- Nothing. Plan 3 is the last plan for spec 006.
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC **#8** (shipping example config demonstrates the five gate causes using generic regex patterns; no customer status names) — **full**
+- Spec AC **#9** (`docs/metrics.md` documents definition, formula, fallback, five gate causes, unclassified-status treatment) — **full**
+
+All other spec ACs are satisfied by plans 1 and 2.
+
+---
+
+## Depends On
+
+- Plan 2 (`classifier-and-compute`) — the feature must be code-complete and live before it's documented; doc strings reference real output field names.
+- Indirectly, plan 1 (`schema-and-walker`) — plan 2's depends_on.
+
+---
+
+## Detailed Task List (TDD)
+
+Documentation edits have no test-first discipline in the usual sense — the "test" is a human-review sweep against the spec ACs. That said, the example config MUST parse cleanly under the existing config-loader tests, and the README / architecture snippets must pass any link-check / markdownlint gates already in CI. Budget for that.
+
+### 1. Rewrite `docs/metrics.md` — `flow_efficiency` entry
+
+**Implementation:**
+- Locate the existing `flow_efficiency` block in `docs/metrics.md`.
+- Replace the body with:
+  1. **Definition** — active-to-total ratio of delivery-flow time per resolved Jira issue.
+  2. **Formula** — `activeSeconds / (activeSeconds + gateSeconds)`; backlog and terminal time excluded.
+  3. **Gate breakdown** — list the five categories (`code-review`, `qa`, `deploy`, `external-blocker`, `other`); note that all five appear in every successful response with zero-fills.
+  4. **Internal-only companion** — document `valueExcludingExternalBlocker`, its intended use ("when we're actually in control"), and why both figures ship.
+  5. **Configuration** — cross-link to `docs/configuration.md`'s `flow.columnRoles` section and to the example in `dev-metrics.config.example.yaml`.
+  6. **Fallback** — explain the `statusCategory` rule (done→terminal / new→backlog / indeterminate→active-work / null→unknown) and the `reason` string that surfaces when it's active.
+  7. **Unclassified statuses** — explain that unmatched statuses with non-zero dwell are listed in output and call out the `reason` hint.
+  8. **Prereqs** — `jira_issue_changelog` must be populated (it already is by the default sync).
+  9. **Anti-pattern note** — cross-link to `docs/anti-patterns.md` reinforcing the workflow-level (not per-engineer) stance.
+
+### 2. Extend `docs/configuration.md` — `flow.columnRoles` section
+
+**Implementation:**
+- Under the existing `flow` / `columnRoles` subsection, add:
+  1. The five `gateKind` values in a short table: category → what it typically models → example status-name patterns.
+  2. The schema constraint that `gateKind` is only meaningful on `role: gate` entries.
+  3. The no-config fallback summary (one paragraph; the full details live in `metrics.md`).
+  4. A cross-link to the worked example in `dev-metrics.config.example.yaml`.
+
+### 3. Update `docs/anti-patterns.md`
+
+**Implementation:**
+- Add a new dated entry (YYYY-MM-DD) titled something like *"Flow efficiency is a work-item metric, never a per-engineer one"*.
+- Body: the metric measures the item's flow through the workflow; the system that generates waiting time is the workflow-plus-capacity, not an individual; any UI, report, or query that attributes per-engineer waiting time based on this metric is explicitly disallowed.
+
+### 4. Update `docs/architecture.md`
+
+**Implementation:**
+- Find the metrics-layer diagram. Adjust it to show a single `walkStatusHistory` primitive feeding both CFD and `flow_efficiency` — no duplicated changelog-walking code path any more.
+- Short paragraph nearby describing the shared primitive.
+
+### 5. Extend `dev-metrics.config.example.yaml`
+
+**Implementation:**
+- Replace the current `flow.columnRoles` example block with one that demonstrates all five `gateKind` buckets:
+  - A regex for generic handoff queues (`passed|awaiting|ready for`) mapped to `role: gate` with no `gateKind` (defaults to `other`).
+  - A regex for code review (`code review|in review|cr$`) mapped to `gate/code-review`.
+  - A regex for QA (`qa|testing|verification`) mapped to `gate/qa`.
+  - A regex for release waits (`ready to release|awaiting deploy|accepted`) mapped to `gate/deploy`.
+  - A regex for external blockers (`on.?hold|blocked|waiting on (client|vendor|partner)`) mapped to `gate/external-blocker`.
+  - A regex for additional terminal states (`archived|cancelled|closed|rejected`).
+- Each block has a `rationale` string.
+- Do **not** use any status name from any specific customer's workflow. The comment above the block makes the project-agnostic stance explicit.
+- Confirm the example parses cleanly under the existing config-schema test harness (no Zod errors).
+
+### 6. Update `README.md`
+
+**Implementation:**
+- In the metrics list, change the `flow_efficiency` entry from whatever placeholder text exists today to a one-liner noting it's computed with a gate-cause breakdown; link to `docs/metrics.md`.
+
+### 7. Update `CHANGELOG.md`
+
+**Implementation:**
+- Add the plan-3 entry: *"docs(flow): document `flow_efficiency` computation, `gateKind` config surface, fallback behaviour, and anti-pattern stance. Example config expanded to demonstrate all five gate causes using generic patterns."*
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] No new unit tests — this is a doc-only plan.
+- [ ] The existing config-schema tests must continue to pass after the example YAML update.
+
+### Integration tests
+- [ ] If the repo has a markdownlint / link-check gate in CI, the updated doc files pass it.
+
+### Acceptance tests
+- [ ] Human review sweep — read each of the 7 doc files in diff and confirm it says what the spec ACs require.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `docs/metrics.md`'s `flow_efficiency` entry names all five `gateKind` categories, describes the no-config fallback, describes the unclassified-status surfacing, and cross-links to `docs/configuration.md` and `dev-metrics.config.example.yaml`.
+2. `docs/configuration.md` documents the five `gateKind` values, the "only on gate entries" constraint, and the no-config fallback hint.
+3. `docs/anti-patterns.md` carries a new dated entry reinforcing the workflow-level stance of flow efficiency.
+4. `docs/architecture.md`'s metrics-layer diagram shows `walkStatusHistory` as a shared primitive used by both CFD and flow efficiency.
+5. `dev-metrics.config.example.yaml` contains one explicit block for each of the five `gateKind` buckets; every status-name reference inside it is a generic regex, not a specific customer's status name.
+6. The example YAML parses cleanly under the existing config-schema test suite — no Zod validation errors.
+7. `README.md`'s metrics list mentions `flow_efficiency` is computed and links to `docs/metrics.md`.
+8. `CHANGELOG.md` has a plan-3 entry under the upcoming release.
+9. `pnpm typecheck` and `pnpm lint` still pass (no accidental breakage in doc-adjacent code).
+10. `pnpm test` passes, including the config-schema tests that ingest the example YAML.
+11. All documentation listed in the spec's Documentation Impact has been updated.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/metrics.md` | Rewrite the `flow_efficiency` entry per AC #1 above. |
+| `docs/configuration.md` | Add `gateKind` subsection under `flow.columnRoles` per AC #2. |
+| `docs/anti-patterns.md` | Add dated entry per AC #3. |
+| `docs/architecture.md` | Update metrics-layer diagram per AC #4. |
+| `dev-metrics.config.example.yaml` | Demonstrate five `gateKind` buckets per AC #5. |
+| `README.md` | One-line update per AC #7. |
+| `CHANGELOG.md` | Plan-3 entry per AC #8. |
+
+---
+
+## Out of Scope (this plan)
+
+- Any code changes to `flow.ts`, `classifier.ts`, `status-history.ts`, `handlers.ts`, or schemas — those are plans 1 and 2.
+- A new `docs/flow-efficiency.md` stand-alone page — folded into `docs/metrics.md` as a unified entry; keeps the doc surface flat.
+- Per-issue drill-through docs (out of scope for spec 006).
+- Business-hours adjustment docs (out of scope for spec 006).
+- Dashboard / UI docs (out of scope for spec 006).
+- Guidance on how to pick between `value` and `valueExcludingExternalBlocker` in external stakeholder communication — that's report-authoring advice, not reference documentation.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 — `docs/metrics.md` `flow_efficiency` entry rewritten; lists all 5 gateKind categories, describes fallback, unclassified-status handling, cross-links to configuration.md + example YAML + anti-patterns.md
+- [x] AC #2 — `docs/configuration.md` `flow.columnRoles` section added with gateKind table, refine constraint, fallback note
+- [x] AC #3 — `docs/anti-patterns.md` carries new "Flow efficiency is a work-item metric" section + dated 2026-04-21 audit entry
+- [x] AC #4 — `docs/architecture.md` has new "Shared status-history primitive" section describing `parseStatusTransitions` / `walkStatusHistory` feeding both CFD and flow-efficiency, plus classifier pipeline
+- [x] AC #5 — `dev-metrics.config.example.yaml` demonstrates all 5 gateKind buckets via generic regex patterns; no customer status names
+- [x] AC #6 — example YAML parses cleanly (`pnpm vitest run src/config` passes)
+- [x] AC #7 — `README.md` mentions flow efficiency + per-cause gate breakdown in the tagline
+- [x] AC #8 — CHANGELOG entry under "spec 006 plan 3 — docs-and-example"
+- [x] AC #9 — `pnpm typecheck` passes; no adjacent code broke
+- [x] AC #10 — `pnpm test` passes (config schema tests ingest the example YAML)
+- [x] AC #11 — all documentation listed in spec's Documentation Impact has been updated

@@ -1,0 +1,338 @@
+---
+id: 003
+slug: frontend-visual-excellence
+plan: 1
+plan_slug: foundation
+level: plan
+parent_spec: docs/specs/003-frontend-visual-excellence.md
+depends_on: []
+status: done
+---
+
+# 003/1: Foundation — design tokens, theme system, typography, motion, focus
+
+> Part 1 of 4 in the 003-frontend-visual-excellence plan. See [parent spec](../../specs/003-frontend-visual-excellence.md).
+
+## Summary
+
+Delivers the foundational layers that every subsequent plan builds on: OKLCH semantic design tokens (light + dark), self-hosted Inter + JetBrains Mono typography, the theme provider with persistence and OS-preference awareness, the motion token scale with reduced-motion behavior, the focus-ring system, and the CSS baseline. Ships observable value on its own: after this plan merges, users see a working theme toggle, disciplined typography, and visible focus rings — even before the chart and component upgrades land.
+
+The existing `web/src/styles.css` is migrated off its 9 raw hex variables to the new semantic token layer. Every existing page continues rendering because token *values* are tuned to stay visually close to the current palette; the difference is that the colors now flip cleanly between light and dark and every component that consumes tokens in later plans does so through a single source of truth.
+
+**Components delivered:**
+- `web/src/styles/tokens.css` (new) — OKLCH semantic tokens for `:root` (light) and `[data-theme="dark"]`, plus `@media (prefers-color-scheme: dark)` fallback
+- `web/src/styles/typography.css` (new) — typography scale, weights, line-heights, tabular-nums utility
+- `web/src/styles/motion.css` (new) — durations, easings, reduced-motion media query
+- `web/src/styles/reset.css` (new) — minimal reset, `:focus-visible` ring
+- `web/src/styles.css` (edit) — `@import` the four new files; migrate every rule off raw hex to tokens; drop the `--bg`/`--panel`/`--panel-2`/`--text`/`--muted`/`--accent`/`--warn`/`--bad`/`--good`/`--border` legacy vars
+- `web/src/theme/ThemeProvider.tsx` (new) — context + hook
+- `web/src/theme/ThemeProvider.test.tsx` (new)
+- `web/src/theme/ThemeToggle.tsx` (new)
+- `web/src/theme/ThemeToggle.test.tsx` (new)
+- `web/src/theme/bootstrap.ts` (new) — pure function that computes resolved theme from `(stored, systemPref)`; called by the FOUC-prevention script
+- `web/src/theme/bootstrap.test.ts` (new)
+- `web/src/main.tsx` (edit) — invoke bootstrap before React mounts
+- `web/src/App.tsx` (edit) — wrap in `ThemeProvider`; mount `ThemeToggle` in header
+- `web/src/test-setup.ts` (edit) — stub `window.matchMedia` for `prefers-color-scheme` and `prefers-reduced-motion`
+- `web/package.json` (edit) — add `@fontsource/inter` and `@fontsource/jetbrains-mono` as dependencies
+- `docs/design-system.md` (new) — foundation sections, placeholder headings for later plans
+- `docs/architecture.md` (edit) — theme system + token layer note
+- `CHANGELOG.md` (edit) — entry for this plan
+
+**Deferred to later plans:**
+- Chart primitive wrapper layer (plan 2)
+- MetricCard / NBadge / SpaceBadge / Boxplot / EmptyState / ErrorCard / Skeleton / Footer visual upgrades (plan 2)
+- Sidebar navigation, new FilterBar with popovers and segmented controls, scope chip row, Radix UI narrow adoption, scope-options enumeration endpoint (plan 3)
+- Page-by-page wiring, cross-theme audit, WCAG AA audit, FCP perf audit, anti-pattern audit, README screenshots (plan 4)
+
+---
+
+## Spec ACs satisfied by this plan
+
+- **Spec AC #1** (theme toggle: light + dark, persists, `prefers-color-scheme` default) — **full**
+- **Spec AC #2** (semantic tokens; no hard-coded hex) — **partial** (tokens established; `styles.css` migrated; the full "no hex anywhere" audit lands in plan 4 after all components and pages are migrated)
+- **Spec AC #6** (Inter + JetBrains Mono, 5-step scale, 3 weights, tabular numerics utility) — **full**
+- **Spec AC #15** (focus rings meeting WCAG AA) — **partial** (ring system + contrast-tuned `--color-focus` token; plan 3 delivers popover keyboard semantics; plan 4 audits tab order)
+- **Spec AC #17** (FCP ≤ 1s, `font-display: swap`, no FOUC) — **partial** (this plan delivers `font-display: swap` via `@fontsource` + FOUC-prevention bootstrap; plan 4 audits the full budget)
+- **Spec AC #18** (WCAG AA + reduced-motion) — **partial** (reduced-motion global media query wired; plan 4 runs the full audit)
+
+---
+
+## Depends On
+
+- Nothing (foundation plan — no prior plans in this spec).
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. OKLCH semantic token layer
+
+**Tests first** (`web/src/styles/tokens.test.ts`):
+- `tokens.css declares every required token name` — read the file as text; assert presence of `--color-surface`, `--color-surface-raised`, `--color-text`, `--color-text-muted`, `--color-text-subtle`, `--color-brand`, `--color-brand-subtle`, `--color-good`, `--color-warn`, `--color-bad`, `--color-border`, `--color-border-strong`, `--color-focus`, `--color-overlay`, `--chart-1`, `--chart-2`, `--chart-3`, `--chart-4`, `--chart-5`, `--chart-6` each appearing at least once
+- `tokens.css defines dark overrides via [data-theme="dark"]` — assert the file contains a `[data-theme="dark"]` selector block
+- `tokens.css defines prefers-color-scheme fallback` — assert `@media (prefers-color-scheme: dark)` appears
+
+**Implementation** (`web/src/styles/tokens.css`):
+- `:root { /* light defaults */ … }` — full token set defined in OKLCH, tuned for WCAG AA body-text contrast against `--color-surface`
+- `[data-theme="dark"] { /* dark overrides */ … }` — same tokens, dark values, also WCAG AA tuned
+- `@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { … } }` — dark defaults when user has no explicit `data-theme` but OS prefers dark
+- `:root[data-theme="light"] { /* explicit light (no-op defaults) */ }` — for symmetry and to suppress the media-query cascade when user opts into light
+- Chart palette: 6 perceptually-balanced hues at fixed lightness/chroma, tuned for both themes (dark-theme values have higher lightness/chroma to read on dark surfaces)
+
+### 2. Typography scale + self-hosted fonts
+
+**Tests first** (`web/src/styles/typography.test.ts`):
+- `typography.css declares expected size tokens` — regex scan: `--font-size-xs`, `--font-size-sm`, `--font-size-md`, `--font-size-lg`, `--font-size-xl`
+- `typography.css declares font family tokens` — `--font-sans`, `--font-mono`
+- `typography.css declares 3 weight tokens` — `--font-weight-regular`, `--font-weight-medium`, `--font-weight-bold`
+- `typography.css includes .num utility with tabular-nums` — regex for `font-variant-numeric: tabular-nums`
+
+**Implementation**:
+- `pnpm --filter @dev-metrics/web add @fontsource/inter @fontsource/jetbrains-mono`
+- `web/src/styles/typography.css`:
+  - `@import '@fontsource/inter/400.css'; @import '@fontsource/inter/500.css'; @import '@fontsource/inter/700.css';`
+  - `@import '@fontsource/jetbrains-mono/400.css'; @import '@fontsource/jetbrains-mono/500.css';`
+  - `:root { --font-sans: 'Inter', system-ui, -apple-system, sans-serif; --font-mono: 'JetBrains Mono', ui-monospace, monospace; }`
+  - Size scale tokens: `--font-size-xs: 11px; --font-size-sm: 12px; --font-size-md: 13px; --font-size-lg: 16px; --font-size-xl: 20px;` (plus `--font-size-hero: 36px` for big-number displays)
+  - Weight tokens: regular/medium/bold
+  - Line-height tokens: `--line-height-tight`, `--line-height-normal`, `--line-height-relaxed`
+  - `html { font-family: var(--font-sans); font-size: var(--font-size-md); line-height: var(--line-height-normal); }`
+  - `code, pre, .num, .mono { font-family: var(--font-mono); }`
+  - `.num { font-variant-numeric: tabular-nums; }` — utility class consumed by number renderers in later plans
+
+### 3. Motion tokens + reduced-motion
+
+**Tests first** (`web/src/styles/motion.test.ts`):
+- `motion.css declares duration tokens` — `--motion-duration-instant`, `--motion-duration-fast`, `--motion-duration-normal`, `--motion-duration-slow`
+- `motion.css declares easing tokens` — `--motion-ease-out`, `--motion-ease-in-out`
+- `motion.css applies reduced-motion media query globally` — regex: `@media (prefers-reduced-motion: reduce)` with `transition-duration: 0` and `animation-duration: 0`
+
+**Implementation** (`web/src/styles/motion.css`):
+- Duration tokens: `0ms`, `100ms`, `150ms`, `250ms`
+- Easing tokens: `cubic-bezier(0.22, 1, 0.36, 1)` for `ease-out`, `cubic-bezier(0.4, 0, 0.2, 1)` for `ease-in-out`
+- `@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; animation-iteration-count: 1 !important; } }`
+
+### 4. Reset + focus ring
+
+**Tests first** (`web/src/styles/reset.test.ts`):
+- `reset.css uses :focus-visible outline` — regex for `:focus-visible` and `outline`
+- `reset.css references --color-focus token`
+
+**Implementation** (`web/src/styles/reset.css`):
+- `*, *::before, *::after { box-sizing: border-box; }`
+- `:focus { outline: none; }` (disable default)
+- `:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; border-radius: 3px; }`
+- `button, input, select, textarea { font: inherit; color: inherit; }`
+
+### 5. Theme bootstrap (pure function)
+
+**Tests first** (`web/src/theme/bootstrap.test.ts`):
+- `resolveTheme returns stored value when present and valid` — input: `('dark', 'light')`, output: `'dark'`
+- `resolveTheme falls back to system pref when stored is 'system'` — input: `('system', 'dark')`, output: `'dark'`
+- `resolveTheme falls back to system pref when stored is null` — input: `(null, 'light')`, output: `'light'`
+- `resolveTheme defaults to 'light' when stored is invalid and system pref unknown` — input: `('bogus', null)`, output: `'light'`
+- `applyTheme sets data-theme attribute on documentElement` — mock documentElement, call `applyTheme('dark')`, assert attribute is `'dark'`
+
+**Implementation** (`web/src/theme/bootstrap.ts`):
+- `export type Theme = 'light' | 'dark' | 'system';`
+- `export type ResolvedTheme = 'light' | 'dark';`
+- `export function resolveTheme(stored: string | null, systemPref: 'light' | 'dark' | null): ResolvedTheme` — pure; returns resolved theme
+- `export function applyTheme(resolved: ResolvedTheme): void` — side-effect; sets `document.documentElement.setAttribute('data-theme', resolved)`
+- `export function readStoredTheme(): Theme` — reads `localStorage.getItem('dev-metrics-theme')`, validates, defaults to `'system'`
+- `export function storeTheme(t: Theme): void` — writes to localStorage
+- `export function detectSystemPref(): ResolvedTheme | null` — reads `window.matchMedia('(prefers-color-scheme: dark)').matches`
+- `export function initTheme(): void` — composed call: `applyTheme(resolveTheme(readStoredTheme(), detectSystemPref()))`; safe to call before React mounts
+
+### 6. ThemeProvider + useTheme
+
+**Tests first** (`web/src/theme/ThemeProvider.test.tsx`):
+- `ThemeProvider renders children` — render `<ThemeProvider><div>child</div></ThemeProvider>`; assert child is in DOM
+- `useTheme returns current theme + setter` — render a test component consuming the hook; assert shape `{ theme, setTheme, resolved }`
+- `default theme is "system" when no stored value` — clear localStorage; render; assert `theme === 'system'`
+- `respects stored "dark" on mount` — set localStorage; render; assert `theme === 'dark'` and resolved is `'dark'`
+- `setTheme("dark") persists to localStorage and updates data-theme attribute` — render; call setter; assert localStorage value and `document.documentElement.getAttribute('data-theme')` both are `'dark'`
+- `when theme is "system", responds to media query change` — render with 'system'; emit `matchMedia` change event; assert resolved flips
+- `throws when useTheme used outside ThemeProvider` — assert hook throws
+
+**Implementation** (`web/src/theme/ThemeProvider.tsx`):
+- `const ThemeContext = createContext<ThemeContextValue | null>(null);`
+- `export function ThemeProvider({ children }: { children: ReactNode })` — state hooks, effect to listen to `prefers-color-scheme` when theme is `'system'`, effect to apply + persist on change
+- `export function useTheme()` — reads context, throws if null
+- Exports the `Theme` and `ResolvedTheme` types from `./bootstrap`
+
+### 7. ThemeToggle
+
+**Tests first** (`web/src/theme/ThemeToggle.test.tsx`):
+- `renders a button with current-theme icon` — render inside ThemeProvider; assert `<button>` with `aria-label`
+- `cycles theme on click: light → dark → system → light` — render; fire 3 clicks; assert state at each step
+- `aria-label reflects current theme for screen readers` — assert label contents
+- `button is keyboard-activatable` — fire Enter and Space keys; assert click handler fires
+
+**Implementation** (`web/src/theme/ThemeToggle.tsx`):
+- `<button onClick={cycle} aria-label={labelFor(theme)}>` with inline SVG icons (sun/moon/monitor) depending on state
+- No external icon library; hand-rolled SVG glyphs
+
+### 8. FOUC-prevention bootstrap + main.tsx wiring
+
+**Tests first** (covered by `bootstrap.test.ts`):
+- Already asserted: `initTheme()` called without React present correctly sets the attribute
+
+**Implementation** (`web/src/main.tsx` edit):
+- Add `import { initTheme } from './theme/bootstrap';` at top
+- Call `initTheme();` immediately before React `createRoot(...).render(...)` so the attribute is on `<html>` before any component paints
+
+### 9. App.tsx wiring
+
+**Tests first** (`web/src/App.test.tsx` additions — file already exists):
+- `App renders inside ThemeProvider` — render; assert ThemeToggle is reachable
+- `ThemeToggle is mounted in the header` — query by role; assert button present
+- `existing health-check flow still works` — existing test stays green
+
+**Implementation** (`web/src/App.tsx` edit):
+- Wrap the whole tree in `<ThemeProvider>`
+- Add `<ThemeToggle />` to the `app-header` element, positioned at the right edge
+
+### 10. Migrate `web/src/styles.css` to tokens
+
+**Tests first** (`web/src/styles.css.test.ts`):
+- `styles.css contains no raw hex colors` — read the file; regex `/#[0-9a-fA-F]{3,8}\b/`; assert zero matches (except within `/* */` comments, which we'll allow by stripping)
+- `styles.css references expected semantic tokens` — spot-check that key tokens (`--color-surface`, `--color-text`, `--color-brand`, `--color-border`) are referenced
+
+**Implementation** (`web/src/styles.css` edit):
+- `@import './styles/reset.css';`
+- `@import './styles/tokens.css';`
+- `@import './styles/typography.css';`
+- `@import './styles/motion.css';`
+- Rewrite every rule in the file to use semantic tokens
+- Delete the `:root { --bg: #...; ... }` block (superseded by `tokens.css`)
+- Keep the rest of the rule structure; just swap `var(--bg)` → `var(--color-surface)`, `var(--panel)` → `var(--color-surface-raised)`, `var(--text)` → `var(--color-text)`, `var(--muted)` → `var(--color-text-muted)`, `var(--accent)` → `var(--color-brand)`, `var(--warn)` → `var(--color-warn)`, `var(--bad)` → `var(--color-bad)`, `var(--good)` → `var(--color-good)`, `var(--border)` → `var(--color-border)`
+- Inline hex in `.prereq-warning` and `.operational-triage-banner` (`#3b2a18`) replaced with a token (new `--color-warn-surface`)
+
+### 11. test-setup.ts — matchMedia stub
+
+**Implementation** (`web/src/test-setup.ts` edit):
+- Stub `window.matchMedia` to return an object with `.matches`, `.addEventListener`, `.removeEventListener`, `.dispatchEvent` — the bare minimum for the ThemeProvider media-query listener. Default `.matches = false` (light), allow per-test overrides.
+
+### 12. Documentation
+
+**Implementation**:
+- `docs/design-system.md` (new) — sections:
+  - "Overview" — one paragraph framing the editorial voice, the anti-Grafana stance, and the peer set (DX / Linear / Vercel)
+  - "Tokens" — token naming convention, OKLCH rationale, light/dark parity table (token → light value → dark value for each)
+  - "Typography" — Inter + JetBrains Mono rationale, size scale, weight scale, `.num` utility for tabular numerics
+  - "Theme" — `[data-theme]` attribute, `ThemeProvider` API, FOUC-prevention bootstrap, `prefers-color-scheme` fallback
+  - "Motion" — duration scale, easing curves, `prefers-reduced-motion` behavior
+  - "Focus" — `:focus-visible` ring, contrast notes
+  - Placeholder section headings (empty for now): "Charts" (plan 2), "Components" (plan 2), "Controls" (plan 3), "Integration" (plan 4)
+
+- `docs/architecture.md` (edit) — add paragraph under the frontend section: the web layer uses a semantic token system in OKLCH, a `[data-theme]` attribute on `<html>` controlled by `ThemeProvider`, and an inline bootstrap script in `main.tsx` that resolves the stored + system preference before React mounts to prevent FOUC.
+
+- `CHANGELOG.md` (edit) — append under a new `## Unreleased` heading:
+  - `### Added` — OKLCH design token system, light and dark themes, Inter + JetBrains Mono typography, motion and focus systems, `ThemeProvider` and `ThemeToggle`.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `tokens.test.ts` — 3 tests (token names present; dark selector present; prefers-color-scheme fallback present)
+- [ ] `typography.test.ts` — 4 tests (size tokens, family tokens, weight tokens, `.num` utility)
+- [ ] `motion.test.ts` — 3 tests (duration tokens, easing tokens, reduced-motion media query)
+- [ ] `reset.test.ts` — 2 tests (focus-visible rule, `--color-focus` reference)
+- [ ] `bootstrap.test.ts` — 5 tests (resolveTheme behavior, applyTheme side effect)
+- [ ] `ThemeProvider.test.tsx` — 7 tests (render, hook shape, defaults, persistence, attribute updates, media query response, throw outside provider)
+- [ ] `ThemeToggle.test.tsx` — 4 tests (render, cycle, aria-label, keyboard)
+- [ ] `styles.css.test.ts` — 2 tests (no raw hex, semantic tokens referenced)
+
+### Integration tests
+- [ ] `App.test.tsx` (extend existing) — ThemeProvider present, ThemeToggle in header, existing health flow intact — 3 added tests
+
+### Acceptance tests
+- [ ] Manual: toggle theme; reload; theme persists. `prefers-color-scheme` respected on fresh localStorage.
+- [ ] Manual: resize DevTools to small; font rendering stays consistent (no FOUC).
+
+**Total: ~28 tests**
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. Light and dark themes both render correctly in the running app; manual toggle via the header control switches between them within one frame; `ThemeToggle` renders a button with an accessible `aria-label` reflecting the current theme.
+2. Theme choice persists across page reloads via `localStorage.dev-metrics-theme`.
+3. On first visit with no stored choice, `prefers-color-scheme` determines the default via the inline bootstrap.
+4. No flash of unstyled content: the `[data-theme]` attribute is present on `<html>` before React mounts, verified by the bootstrap unit test.
+5. `web/src/styles.css` contains no raw hex color values; every color reference goes through a semantic token; verified by the `styles.css.test.ts` regex scan.
+6. Inter and JetBrains Mono are loaded via `@fontsource` packages with `font-display: swap`; both families are declared in `typography.css`.
+7. The 5-step font-size scale, 3-weight scale, and 3-step line-height scale are declared as tokens in `typography.css`.
+8. Motion tokens (4 durations, 2 easings) are declared; `@media (prefers-reduced-motion: reduce)` disables transitions and animations globally.
+9. `:focus-visible` renders a 2px outline using `--color-focus` with WCAG AA contrast in both themes.
+10. `docs/design-system.md` exists with Overview, Tokens, Typography, Theme, Motion, and Focus sections plus placeholder headings for later plans.
+11. `docs/architecture.md` includes the theme system paragraph.
+12. `CHANGELOG.md` has an `Unreleased → Added` entry for this plan's work.
+13. All new and modified code has corresponding tests in the Test Plan above.
+14. `pnpm --filter @dev-metrics/web test` passes.
+15. `pnpm --filter @dev-metrics/web build` passes (TypeScript + Vite build clean).
+16. `pnpm biome check` passes at the repository root.
+
+**Partial-state criterion:**
+- Every existing page renders without visual regression. Chart colors, card chrome, and filter controls look the same as before (because token *values* are tuned close to the legacy palette). Plans 2-4 layer visual upgrades on top of this foundation; this plan is intentionally conservative about visible change so it can merge independently without coupling to later work.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/design-system.md` | **Create**. Sections: Overview, Tokens (OKLCH, naming, light/dark parity table), Typography (Inter + JetBrains Mono, scale, weights, `.num` utility), Theme (`[data-theme]`, `ThemeProvider`, FOUC bootstrap, `prefers-color-scheme`), Motion (duration/easing scale, reduced-motion), Focus (`:focus-visible` ring, contrast). Placeholder headings for Charts / Components / Controls / Integration. |
+| `docs/architecture.md` | **Edit**. Add paragraph in the frontend section on the theme system: semantic tokens in OKLCH, `[data-theme]` attribute, FOUC-prevention bootstrap in `main.tsx`. |
+| `CHANGELOG.md` | **Edit**. Append under `## Unreleased → ### Added`: design tokens, theme system, typography, motion, focus. |
+
+---
+
+## Out of Scope (this plan)
+
+Deferred to later plans in this spec:
+- Chart primitive wrapper layer — plan 2
+- MetricCard / NBadge / SpaceBadge / Boxplot / EmptyState / ErrorCard / Skeleton / Footer visual upgrades — plan 2
+- Sidebar navigation — plan 3
+- New FilterBar (date presets, multi-select popovers, segmented controls) — plan 3
+- Scope chip row replacing the scope-summary sentence — plan 3
+- Radix UI narrow adoption — plan 3
+- Scope-options enumeration endpoint (`/api/scope/options`) — plan 3
+- Page-by-page wiring of new primitives — plan 4
+- Cross-theme QA audit, WCAG AA a11y audit, FCP perf audit, anti-pattern audit — plan 4
+- README screenshot refresh — plan 4
+
+Originally out of scope for the spec (carried over for reviewer clarity):
+- New metrics, new ingestion, new metric data, new routes.
+- Per-engineer dashboards, Personal / IC views, leaderboards.
+- Command palette (`⌘K`) and saved filter presets / bookmarks.
+- Slack integration, alerts, notifications, scheduled reports, export-to-PDF.
+- Multi-tenant, SSO, auth.
+- Mobile-first layouts; internationalization.
+- Replacing Recharts; Tailwind migration; framer-motion.
+- User-facing theme editor.
+- Animation on numbers (odometers).
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 (light/dark both render; toggle works)
+- [x] AC #2 (theme persists)
+- [x] AC #3 (prefers-color-scheme default)
+- [x] AC #4 (no FOUC)
+- [x] AC #5 (styles.css has no raw hex)
+- [x] AC #6 (Inter + JetBrains Mono via @fontsource, font-display: swap)
+- [x] AC #7 (typography scale tokens)
+- [x] AC #8 (motion tokens + reduced-motion global)
+- [x] AC #9 (focus-visible ring)
+- [x] AC #10 (design-system.md created)
+- [x] AC #11 (architecture.md updated)
+- [x] AC #12 (CHANGELOG entry)
+- [x] AC #13 (tests cover all new code)
+- [x] AC #14 (web tests pass)
+- [x] AC #15 (web build passes)
+- [x] AC #16 (biome check passes)

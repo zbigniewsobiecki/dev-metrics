@@ -1,0 +1,223 @@
+---
+id: 002
+slug: web-insights-and-ux
+level: spec
+title: Web insights and UX upgrades — surface untapped data, harden display
+created: 2026-04-18
+status: done
+---
+
+# 002: Web insights and UX upgrades — surface untapped data, harden display
+
+## Problem & Motivation
+
+The platform shipped with the DORA Four Keys, PR Cycle, Flow, Review Health, Quality, Outliers, Bottlenecks, and Hotspots — the canonical SDLC metrics catalog. Every metric is honest by construction (no lone means, no per-engineer rankings, prerequisites declared). But empirical inspection of a fresh sync (2 repos + 1 Jira project, ~3 weeks of data) shows that we capture far more signal than we surface:
+
+- **47,759 Jira changelog entries** sit in the database. We use them only to detect status reopens. They contain 12,923 status transitions and 8,787 sprint-field changes — enough to draw a Cumulative Flow Diagram, compute time-in-status per board column, surface "ping-pong" tickets bouncing between states, and decompose sprint scope-change into added/removed/re-estimated.
+- **218 GitHub workflow runs** sit in the database with a 30% failure rate. Nothing in the UI exposes CI health — pass rate, duration distribution, flaky-SHA detection. CI reliability is in DORA's spirit but currently invisible.
+- **221 closed sprints + 8.8K sprint-field changelog events** are unused. Sprint commitment vs delivery (the "say-do ratio") is the canonical Scrum predictability metric, and it's a one-pass query over data we already have.
+- **53 force-push events on 47 PRs** sit in `gh_timeline_events`. We use only `ready_for_review`. PRs getting force-pushed many times is a flow signal worth surfacing.
+- **Issue-type cohorts** (1,189 Tasks / 979 Bugs / 73 Stories / 88 Sub-tasks / 117 Epics) get aggregated into a single cycle-time distribution. Bugs and Stories have inherently different shapes; aggregating obscures the most actionable signal.
+
+Beyond untapped data, the UX of existing metrics is functional but bare:
+- Every metric is a snapshot. There is no trend view anywhere except weekly issue throughput. Without trend, the operator cannot see whether things are getting better or worse.
+- Distributions render as a custom horizontal bar with no comparison to other distributions, no visualization of skew, and no honest signal of how few samples back each percentile.
+- Numbers don't link anywhere. Seeing "P95 lead time = 4 days" prompts "which PR(s)?" and the user has no path to the answer.
+- Number formatting is inconsistent — Pickup Time renders the same on a 4-minute median and a 6-day P95.
+- Prerequisites and proxy badges work but are easy to miss in the visual hierarchy.
+
+This spec adds a curated set of high-leverage views derived from already-captured data, plus targeted UX upgrades to existing metrics — under the same anti-pattern constraints that have governed the platform since v1.
+
+---
+
+## Goals
+
+1. Operators can see whether each headline metric is trending better, worse, or flat over the last 12 weeks at a glance — without leaving the metric's existing card.
+2. Operators can see how flow moves through Jira board columns over time (Cumulative Flow Diagram), and which tickets are bouncing between states most.
+3. Operators can see CI/CD pipeline health — pass rate, duration distribution, flaky-SHA detection — separately from deploy frequency.
+4. Operators can see sprint commitment-vs-delivery (the "say-do ratio") for every closed sprint, with the scope-change decomposed into added / removed / re-estimated work.
+5. Operators can see how cycle time differs by issue type (Story vs Bug vs Task), instead of a single aggregated number.
+6. Operators can see how often each PR went through review-iteration cycles (CHANGES_REQUESTED → resubmission) and how often PRs are getting force-pushed.
+7. Every distributional metric carries an honest sample-size badge; small N is visually flagged, not buried.
+8. Every distribution renders as a boxplot — the standard skew-honest visualization — replacing the current bar.
+9. Every count or list row links through to the underlying PR or Issue detail page; outliers are fully clickable.
+10. Every metric carries a SPACE-dimension badge (Satisfaction / Performance / Activity / Communication / Efficiency) reinforcing the multidimensional stance the project takes from the SPACE framework.
+11. Operators see the active scope at a glance below the filter controls — counts, window, repos, projects, team — without having to mentally reconstruct it from the controls.
+12. Where a metric has no data to render, the operator sees a guided message explaining the likely cause and where to look — never an empty card.
+
+---
+
+## Non-goals
+
+- **Per-engineer ranking views** of any kind. Anti-pattern, governed by `docs/anti-patterns.md`.
+- **File-level hotspot ingestion**. The original spec deferred per-commit file-stats to v2; that ingestion is not part of this spec.
+- **Incident-tool integration for Change Failure Rate** (PagerDuty, Jira incidents). Original spec deferred to v2.
+- **OAuth, SSO, multi-tenant**. Project remains local-first.
+- **Persisting metric snapshots to disk**. Trends are computed on-demand; no new schema for historical aggregates.
+- **Bootstrap confidence intervals on percentiles**. Sample-size badge captures 80% of the value at 1% of the implementation cost.
+- **Bespoke trend pages**. Trends live inline on existing cards; no `/trends` route.
+- **New metric for Bottlenecks or Hotspots beyond what already exists**. Bottlenecks is operational-triage; trend lines on triage views invite misuse. Hotspots remains v1 (repo-level) until file-stats ingestion lands.
+- **Removing or breaking the existing API contract**. New fields are additive; existing consumers continue to work.
+
+---
+
+## Constraints
+
+- **Anti-pattern compliance**: every new view, badge, drill-through, and trend line is reviewed against `docs/anti-patterns.md` before landing. No metric without a prerequisite check; no proxy without a disclosure badge; no aggregate that mixes individual and team data on the same page.
+- **No new top-level dependencies beyond the React ecosystem**. Recharts is already a dep; reuse it. No Visx, no Nivo, no D3 — boxplot is implemented as a custom Recharts composed-chart shape.
+- **Performance**: every page loads within 1 second on the operator's local DB at the current dataset scale (≤10 repos × 1 year, ≤5 Jira projects × 1 year). Trend computation must not regress page load past this budget.
+- **Honesty hierarchy**: when prerequisites are unmet or sample size is too small to compute a percentile honestly (n<5), render the existing prerequisite-warning component or an explicit "insufficient data" message. Never fabricate a number to fill a card.
+- **Distribution shape stays canonical**: the `Distribution` envelope (`{ n, min, p50, p75, p85, p95, max }`) does not change. No `mean` field. Boxplot rendering uses the existing percentiles.
+- **Backwards compatibility**: existing API endpoints stay stable; new fields are additive. Old UI code paths render the same data.
+
+---
+
+## User stories / Requirements
+
+### Trend visibility (existing metrics)
+- As an operator, I see a 12-week sparkline beside every distributional metric (PR Cycle pickup/review/merge/coding, DORA Lead Time, DORA MTTR, Flow throughput, Flow cycle-time, CI pass rate). Sparkline shows the percentile (default P50, configurable per card) week-over-week.
+- I do NOT see trend sparklines on ratio metrics (CFR, coverage, requested-changes-rate) or operational-triage views (Bottlenecks). This is deliberate.
+
+### Cumulative Flow Diagram (new)
+- As an operator on a new "Flow" subview, I see a stacked area chart of WIP by board column over the current scope window. The chart updates with the active filter controls.
+- I can switch between configured Jira boards via a board selector. CFD per project (rolling up across boards) is not provided.
+- Where boards have no column configuration ingested (the prerequisite), the page shows a clear "needs board configuration" warning rather than an empty chart.
+
+### Time-in-column / Status-hop "ping-pong"
+- As an operator, I see a per-status histogram of how long issues spend in each column (boxplot per column). Renders alongside the CFD.
+- I see a Status-Hop Outliers list (P95-of-cohort) on the Outliers page, alongside PR Size and PR Age. Each row links through to the issue detail page.
+
+### CI / Pipelines (new top-level page)
+- As an operator on `/pipelines`, I see overall workflow run pass rate, failure rate, cancelled rate; a duration distribution (boxplot); and a flaky-SHA list — SHAs that produced both `success` and `failure` conclusions across `run_attempt`.
+- The page filters by repo + window via the active filter controls.
+- Where no workflow runs exist in scope, the page shows "no workflow runs in scope" rather than empty charts.
+
+### Sprints (new top-level page)
+- As an operator on `/sprints`, I see a table of historical closed sprints in the current Jira-project scope, each row showing: sprint name, start/end dates, committed-at-start count, completed-at-end count, say-do ratio (%), and a scope-change decomposition (added / removed / re-estimated).
+- A header summary card shows the median say-do ratio across the visible sprints with an honest sample-size badge.
+- Where sprint changelog data is missing for a sprint (committed-at-start can't be reconstructed), the row is shown but the say-do cell renders "—" with a hover-explanation.
+
+### Cycle-time by issue type (Flow page enhancement)
+- The Flow page renders one cycle-time boxplot per top-N issue types (configurable; default 5) — small multiples laid out horizontally.
+- The current single aggregate cycle-time distribution is removed; the segmented view replaces it. Aggregate is misleading because issue-type cohorts have inherently different shapes.
+
+### PR review iterations + force-push
+- The Review Health page adds a "Review Iterations" boxplot — count of `CHANGES_REQUESTED` → resubmission cycles per merged PR.
+- The PR Cycle page adds a "Force-push count" supplementary metric next to Pickup Time, showing the distribution of `head_ref_force_pushed` events per PR. Hover-help explains what it indicates ("rebase pain / re-work").
+
+### Sample-size confidence
+- Every metric card showing a distribution renders an n-badge: red <30, amber 30–100, green ≥100. Hover-help links to a short doc paragraph explaining why small N matters for percentile reporting.
+
+### Boxplot replacement
+- The existing custom horizontal-bar distribution component is replaced everywhere by a boxplot rendering using min, P50, P75, P85, P95, max, with the median and P85 visually emphasised.
+- Adaptive unit formatting on the axis (seconds → minutes → hours → days based on the value's magnitude per axis tick, not a single rule per chart).
+
+### Drill-through navigation
+- Every count or row in Outliers, Bottlenecks, Sprints (new), Pipelines (new flaky-SHA list), and Per-Repo tables on Overview links through to the relevant PR detail, Issue detail, or filtered scope view.
+- Where no detail page exists (e.g., a sprint), the link opens a focused view of the sprint's issues using the existing IssueDetail page.
+
+### Scope-summary header
+- Below the active filter controls, a one-line summary renders: "Scope: 47 PRs · 2,446 issues · 218 workflow runs · window 2026-04-01 → 2026-04-18 · 2 repos · 1 Jira project · no team filter". Updates reactively with the active filter controls.
+
+### SPACE framework badges
+- Every metric card carries one or more SPACE-dimension letters (e.g., "E" for Efficiency, "C" for Communication). Badges render alongside the existing CHAOSS-id and Definition row on the metric card. Hover reveals the dimension's full name and a one-sentence definition.
+
+### Empty-state helpfulness
+- Every metric that can return zero data (DORA with no deploy events, CI Health with no workflow runs, Sprints with no closed sprints) renders an actionable empty-state message: what's missing, what to check (config, sync window, deploy strategy), with a link to the relevant docs section.
+
+---
+
+## Research Notes
+
+- **Cumulative Flow Diagram interpretation** (Vacanti, Kanban Tool, Wikipedia): parallel bands signal a stable workflow; widening bands signal bottlenecks; narrowing bands signal underutilisation. CFD visualises WIP, throughput, and cycle time in a single chart and is the canonical Kanban flow visualisation.
+- **Sprint say-do ratio benchmarks** (Atlassian community, BrokenBuild): ≥70% commit-done ratio indicates healthy planning; <60% indicates poor planning or scope churn. The total scope change decomposes as `added work + removed work + estimation change` — useful for diagnosing whether instability comes from unplanned work, deliberate adjustments, or estimation drift.
+- **CI flakiness detection** (DORA, Grafana CI/CD observability): a high pipeline failure rate compounds onto Lead Time and Deployment Frequency. Flaky tests are detectable when the same SHA produces different conclusions across `run_attempt` values; this is the operationally cheap signal worth surfacing first.
+- **PR review iterations** (LinearB metrics glossary): "PR Maturity" measures the proportion of a PR that remained unchanged after submission. Counting CHANGES_REQUESTED → resubmission cycles is the direct, observable form of the same idea.
+- **SPACE framework** (Forsgren et al., ACM Queue 2021): productivity is multidimensional and cannot be summarised by a single number. Tagging each metric with which dimension(s) it serves reinforces the multidimensional stance and prevents readers from collapsing the dashboard into "the one number."
+- **Bootstrap confidence intervals at small N** (Wikipedia, ScienceDirect): basic percentile bootstrap CIs are too narrow at n<50 and unreliable at n<5. We chose colour-coded n-badges over bootstrap CIs because the badge captures the honesty signal (small N → low confidence) at vastly less implementation and rendering cost.
+- **Issue-type segmented cycle time** (LinearB, BrokenBuild): bug, story, and task cohorts have inherently different cycle-time shapes. A single aggregate misleads. Small-multiples per type is the established display pattern.
+
+---
+
+## Open Source Decisions
+
+| Tool | Solves | Decision | Reason |
+|------|--------|----------|--------|
+| [Recharts](https://recharts.org/) (already a web dep) | Trend lines, sparklines, area charts, bar charts | **Use** | Already integrated; component-based; matches existing React patterns. |
+| Custom Recharts ComposedChart for boxplots | Boxplot rendering | **Wrap** | Recharts has no native boxplot; a custom `<ComposedChart>` rendering five horizontal bars plus a whisker line covers the use case in ~50 lines without adding a dep. |
+| [Visx](https://airbnb.io/visx/) (Airbnb low-level viz) | Boxplots, custom CFDs | **Skip** | A heavy dep for one chart type; Recharts custom-renderer is sufficient. |
+| [Nivo](https://nivo.rocks/) | Pre-styled charts | **Skip** | Heavier than Recharts; aesthetic improvement isn't worth the migration. |
+| [Apache DevLake](https://devlake.apache.org/) | Same metric problem space, different philosophy | **Skip** | Heavy multi-service stack (Grafana + plugins) with no anti-pattern stance; we want the opposite shape. |
+| [Middleware HQ](https://github.com/middlewarehq/middleware) / [Four Keys](https://github.com/dora-team/fourkeys) | DORA dashboards | **Skip** | We already compute DORA; their UX has nothing the anti-pattern stance allows us to adopt directly. |
+| [date-fns](https://date-fns.org/) (already a web dep) | Date math for trend buckets and sprint windows | **Use** | Already integrated. |
+| [simple-statistics](https://simple-statistics.github.io/) | Bootstrap CIs | **Skip** | Confidence-interval display is replaced by sample-size badge per strategic decision #3. |
+
+---
+
+## Strategic decisions
+
+1. **Trend lines on distributional metrics only, not on ratio or triage metrics.** Ratio metrics (CFR, coverage, requested-changes-rate) and triage views (Bottlenecks) are removed from trend scope because trend-watching them invites leadership misuse. Trends live as inline sparklines on existing cards, not as a separate page.
+2. **Trends computed on-demand, no snapshot storage.** No `metric_snapshots` table, no scheduled job. The query layer is fast enough at our dataset scale; persistent snapshots add a "what's the source of truth" question we do not need to answer.
+3. **Sample-size confidence as a colour-coded n-badge, not bootstrap CIs.** The badge captures the honesty signal at 1% of the implementation cost.
+4. **Cumulative Flow Diagram per board, not per project.** Boards have different column configs; aggregating obscures the column-aware story.
+5. **CI Health is a new top-level page (`Pipelines`), not a tab on Overview.** Workflow run health is distinct enough from DORA to warrant its own page; tab on Overview would crowd the visual hierarchy.
+6. **Sprint metrics are a new top-level page (`Sprints`), not a tab on Flow.** Sprint commitment is Scrum-orthodox; Flow is Kanban-orthodox. Conflating muddles the philosophical story; separate pages let each frame stand on its own.
+7. **Boxplots rendered via a custom Recharts composed-chart, not by adding Visx.** Zero new dependencies for one chart type.
+8. **SPACE-dimension badges on every metric card.** Reinforces the multidimensional stance the platform inherits from the SPACE framework. Low visual cost, high framing value.
+9. **Drill-through covers row-clickability everywhere; "click P95 to see those PRs" deferred.** The latter requires new API endpoints (filter by metric value); rows + filtered list views deliver 80% of the value with no API churn.
+10. **Status-hop "ping-pong" ships as a new Outliers category, not a new page.** It already exists in the v2 backlog (`outlier_ticket_hops` per `docs/metrics.md`); this spec lands it.
+11. **PR review iterations as a new metric on Review Health; force-push as a supplementary indicator on PR Cycle.** Each lives where its conceptual story already lives.
+12. **Issue-type-segmented cycle time replaces the existing aggregate.** Aggregate cycle time mixes incompatible cohorts and is removed; small multiples per top-N type take its place on the Flow page.
+13. **Distribution boxplot replaces the existing horizontal-bar distribution component everywhere.** Boxplot is the industry-standard skew-honest visualisation; the custom bar component is retired.
+14. **Adaptive unit formatting per axis tick, not per chart.** Pickup Time on a single chart spans seconds to days; one rule per chart misformats either end. Per-tick formatting matches the magnitude of each value.
+15. **Empty-state messages must be actionable, not silent.** Where a metric has no data, render the prerequisite or a guided message naming the likely cause and pointing to docs — never an empty card.
+
+---
+
+## Acceptance Criteria (outcome-level)
+
+1. On every distributional metric card (PR Cycle pickup/review/merge/coding, DORA Lead Time, DORA MTTR, Flow throughput, Flow cycle-time per type, CI pass rate), a 12-week sparkline renders the chosen percentile or value over time, updating with the active filter controls's window scope.
+2. The Flow page replaces the aggregate cycle-time distribution with one boxplot per top-N issue types (default 5). Where issue-type data is missing, that small-multiple is omitted; the others render normally.
+3. A new `Cumulative Flow Diagram` view on the Flow page shows a stacked area chart of WIP by Jira board column over the scope window. A board selector switches between configured boards. Where no board column config exists, a clear prerequisite warning replaces the chart.
+4. Alongside the CFD, a per-column time-in-status boxplot grid renders one boxplot per board column.
+5. The Outliers page adds a fifth category — Status-Hop Outliers — listing issues whose status-transition count exceeds the P95 of their issue-type cohort. Each row links through to the issue detail page.
+6. A new `Pipelines` top-level page renders: overall pass / failure / cancelled rate as a stacked bar; workflow run duration as a boxplot; a flaky-SHA list (SHAs producing both success and failure across `run_attempt`). Filters via the active filter controls.
+7. A new `Sprints` top-level page renders a table of historical closed sprints with committed-at-start count, completed-at-end count, say-do ratio (%), and scope-change decomposition (added / removed / re-estimated). A header summary card shows the median say-do ratio across the visible sprints.
+8. The Review Health page adds a "Review Iterations" boxplot showing the distribution of CHANGES_REQUESTED → resubmission cycles per merged PR.
+9. The PR Cycle page adds a force-push count distribution panel next to Pickup Time, with hover-help explaining the metric.
+10. Every distributional metric card renders an n-badge: red <30, amber 30–100, green ≥100. Hover-help links to the docs paragraph on small-sample percentile honesty.
+11. Every distribution renders as a boxplot using min / P50 / P75 / P85 / P95 / max with median and P85 emphasised. Adaptive unit formatting per axis tick (seconds / minutes / hours / days). The previous horizontal-bar distribution component is no longer rendered anywhere.
+12. Every count, list row, and per-repo / per-sprint / per-issue-type entry on Outliers, Bottlenecks, Sprints, Pipelines, and Per-Repo tables links through to PR detail, Issue detail, or a filtered list view.
+13. A scope-summary line renders below the active filter controls showing PR count, issue count, workflow run count, the time window, the active repos, the active Jira projects, and the active team filter.
+14. Every metric card carries one or more SPACE-dimension badges with hover-revealed dimension name and definition.
+15. Every metric that can return zero data renders an actionable empty-state message naming the likely cause (config, sync window, deploy strategy, board configuration) and linking to the relevant docs section.
+16. The full anti-pattern audit passes: no new view exposes a per-engineer ranking; no new chart renders a lone arithmetic mean; every new metric declares its prerequisites and (if applicable) its proxy badge; no aggregated team data is co-located with individual data.
+17. Every existing API endpoint continues to return the same shape; new fields are additive only.
+
+---
+
+## Documentation Impact (high-level)
+
+- `docs/metrics.md` — add catalog entries for the new metrics: `flow_cfd`, `flow_time_in_status`, `outlier_ticket_hops` (lift from "v2" to v1), `ci_pass_rate`, `ci_duration`, `ci_flaky_shas`, `sprint_say_do_ratio`, `sprint_scope_change`, `pr_review_iterations`, `pr_force_push_count`. Each gets the canonical (definition, formula, prerequisite, proxy, SPACE-dimension) row.
+- `docs/anti-patterns.md` — add a section on "honest small-sample reporting" explaining the n-badge convention and why we don't use bootstrap CIs.
+- `docs/architecture.md` — note that trends are computed on-demand (no snapshot table) and the rationale.
+- `docs/sync.md` — note that sprint say-do ratio depends on the changelog history of `Sprint` field changes, which is already retained per the existing changelog-history policy.
+- `README.md` — refresh the screenshot section / feature list to mention CFD, Pipelines, Sprints, and the SPACE-dimension framing.
+- `CHANGELOG.md` — entry for the spec landing.
+
+---
+
+## Out of Scope
+
+- Per-engineer ranking, scoring, or sorting views of any kind.
+- File-level hotspots (deferred to a later spec; requires per-commit file-stats ingestion).
+- Incident-tool integration for Change Failure Rate (PagerDuty, Jira incidents) — deferred.
+- OAuth, SSO, multi-tenant hosting — the platform remains local-first.
+- Persisting metric snapshots to disk; introducing a scheduled aggregator job.
+- Bootstrap confidence intervals on percentiles.
+- Bottlenecks page enhancements beyond drill-through (trend lines on triage views invite misuse).
+- Hotspots page enhancements beyond drill-through (v1 is repo-level until file-stats lands).
+- A dedicated `/trends` route or any standalone trend page.
+- Real-time / streaming dashboard updates; the existing on-page-load query model stays.
+- Customisable per-team metric thresholds, alerts, or notifications.
+- Export-to-PDF / scheduled-report features.

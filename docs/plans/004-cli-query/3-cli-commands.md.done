@@ -1,0 +1,313 @@
+---
+id: 004
+slug: cli-query
+plan: 3
+plan_slug: cli-commands
+level: plan
+parent_spec: docs/specs/004-cli-query.md
+depends_on: [1-handlers.md, 2-cli-core.md]
+status: done
+---
+
+# 004/3: CLI commands — commander wiring, subcommands, docs, guardrail
+
+> Part 3 of 3 in the 004-cli-query plan. See [parent spec](../../specs/004-cli-query.md).
+
+## Summary
+
+Assemble the user-visible CLI surface on top of plans 1 + 2. Eight new commander subcommands — `get`, `list`, `trend`, `pr`, `issue`, `scope`, `boards`, `catalog` — each a thin adapter over the shared handlers from plan 1 and the primitives from plan 2. Also: per-metric `--help` generation, the anti-pattern guardrail assertion test, and every user-facing doc update (README, metrics.md, architecture.md, anti-patterns.md, CHANGELOG).
+
+This is the plan that ships user value. After it merges, the operator can `dev-metrics get dora --team platform --from 30d` from any terminal and get a readable table — no `serve`, no `curl`, no `jq`.
+
+**Components delivered:**
+- `src/cli/query/commands/get.ts` — `dev-metrics get <metric>` with shared filter flags.
+- `src/cli/query/commands/list.ts` — `dev-metrics list [--verbose]`.
+- `src/cli/query/commands/trend.ts` — `dev-metrics trend <metric> [--percentile] [--weeks]`.
+- `src/cli/query/commands/pr.ts` — `dev-metrics pr <id>`.
+- `src/cli/query/commands/issue.ts` — `dev-metrics issue <key>`.
+- `src/cli/query/commands/scope.ts` — `dev-metrics scope`.
+- `src/cli/query/commands/boards.ts` — `dev-metrics boards`.
+- `src/cli/query/commands/catalog.ts` — `dev-metrics catalog`.
+- `src/cli/query/register.ts` — registers all eight subcommands on the commander program; shared filter-option block for metric-scoped commands.
+- `src/cli/query/help.ts` — `formatMetricHelp(metricId)` builds the per-metric help string (definition/formula/prereqs/proxy/SPACE/example).
+- `src/cli/query/run-command.ts` — generic `runCommand(opts, fn)` that opens the DB, handles error → exit-code mapping, closes resources.
+- `src/cli/index.ts` — adds `registerQueryCommands(program)` call.
+- `src/cli/query/register.test.ts` — commander-registry anti-pattern guardrail.
+
+**Nothing deferred.** All 19 spec ACs are delivered end-to-end by the time this plan is `.done`.
+
+---
+
+## Spec ACs satisfied by this plan
+
+Fully satisfied (end-to-end after merge):
+
+- Spec AC #1 (one-command metric pull) — **full**.
+- Spec AC #2 (`list` discovers every metric within 40 rows) — **full**.
+- Spec AC #3 (TTY-aware default format) — **full (plan 2 primitives wired here)**.
+- Spec AC #4 (`--json` / `--table` / `--csv` overrides) — **full**.
+- Spec AC #5 (filter flags match server 1:1) — **full (plan 1 schema + plan 2 parser wired here)**.
+- Spec AC #6 (`--from` / `--to` defaults + env overrides) — **full**.
+- Spec AC #7 (direct SQLite, no `serve` required) — **full**.
+- Spec AC #8 (no duplication, byte-identical envelope) — **full (plan 1 module + CLI consumer here; tests assert byte equality against HTTP)**.
+- Spec AC #9 (`pr` / `issue` drill-through) — **full**.
+- Spec AC #10 (`trend` command) — **full**.
+- Spec AC #11 (`scope` command) — **full**.
+- Spec AC #12 (`boards` command) — **full**.
+- Spec AC #13 (`catalog` command) — **full**.
+- Spec AC #14 (exit codes) — **full**.
+- Spec AC #15 (n-badge in table + JSON) — **full**.
+- Spec AC #16 (prereq warnings on stderr) — **full**.
+- Spec AC #17 (anti-pattern guardrail) — **full** (assertion test in this plan).
+- Spec AC #18 (color only when TTY + !NO_COLOR) — **full**.
+- Spec AC #19 (`<metric> --help` detail) — **full**.
+
+---
+
+## Depends On
+
+- Plan 1 (`1-handlers`) — provides `src/query/handlers.ts::{runDora, runPrCycle, runFlow, runCfd, runTimeInStatus, runCycleTimeByType, runReviewHealth, runReviewIterations, runQuality, runCiPipelines, runOutliers, runBottlenecks, runHotspots, runSprints, runForcePush, runTrend, runScopeSummary, runBoards, runCatalog, loadPullRequestDetail, loadIssueDetail}`. Plan 3 commands call these directly.
+- Plan 2 (`2-cli-core`) — provides `src/cli/query/formatters/*`, `src/cli/query/filters.ts::parseCliFilters`, `src/cli/query/output-target.ts::{detectFormat,shouldUseColor,shouldUseUnicode}`, `src/cli/query/exit-codes.ts::ExitCode`.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Generic command runner
+
+**Tests first** (`src/cli/query/run-command.test.ts`):
+- `runCommand({ db: ':memory:' }, async (ctx) => ...)` — opens DB, passes ctx, closes DB.
+- When the callback throws with a `PrereqMissingError` — caller observes `process.exitCode = 3`.
+- When the callback throws with a generic `Error` — caller observes `process.exitCode = 1`.
+- When the DB has empty `sync_watermarks` — caller observes `process.exitCode = 4` and a helpful stderr message pointing to `dev-metrics sync`.
+- When the callback throws a `UsageError` (unknown metric, bad flag) — caller observes `process.exitCode = 2`.
+
+**Implementation** (`src/cli/query/run-command.ts`):
+- `export class PrereqMissingError extends Error {}` and `export class UsageError extends Error {}`.
+- `export async function runCommand<T>(opts: RunOptions, fn: (ctx: CommandContext) => Promise<T>): Promise<void>`.
+- Body: open DB, check `sync_watermarks` count (throws `NotInitializedError` if empty — code 4), invoke `fn`, map thrown errors to exit codes via a switch, always `handle.close()` in `finally`.
+- Resolve format + color + unicode preferences once here and pass via `ctx`.
+
+### 2. `get` command
+
+**Tests first** (`src/cli/query/commands/get.test.ts`):
+- `dev-metrics get dora --from 30d` against a seeded DB — exit 0, stdout contains four rows (DF/LT/CFR/MTTR).
+- `dev-metrics get dora --json` — stdout is valid JSON, shape `{ data, meta }` matching `runDora`'s return.
+- `dev-metrics get unknown_metric` — exit 2, stderr contains `Unknown metric: unknown_metric`.
+- `dev-metrics get cfd` (no `--board-id`) — exit 3, stderr contains `Prereq missing: board not configured`; stdout empty.
+- `dev-metrics get pr-cycle --from 30d --team platform` against seeded data — four distribution rows rendered.
+- `dev-metrics get pr-cycle --from 30d --team platform --format csv` — RFC-4180 CSV on stdout.
+- Byte-equality check: for a fixed scope, `formatJson(await runDora(db, scope, cfg))` matches the HTTP `/api/metrics/dora` response body. (Anchors AC #8.)
+
+**Implementation** (`src/cli/query/commands/get.ts`):
+- Signature: `export function registerGetCommand(program: Command, sharedFilterOpts: () => OptionSpec[]): void`.
+- Body: `program.command('get <metric>').addOption(...shared).action(async (metricId, opts) => runCommand(opts, async (ctx) => { ... }))`.
+- Dispatch table mapping metric id → `{ compute, envelopeKey }` (the envelope key identifies which member of the returned `{data, meta}` to render; e.g., `pr_cycle_pickup` pulls `data.pickup` + `meta.pickup`).
+- For distribution metrics, render one row per sub-metric; for DORA, render 4 rows; etc.
+- Unknown metric → throw `UsageError('Unknown metric: ' + id)` → exit 2.
+- Prereq-missing → throw `PrereqMissingError(reason)` → exit 3.
+
+### 3. `list` command
+
+**Tests first** (`src/cli/query/commands/list.test.ts`):
+- `dev-metrics list` — stdout contains a 4-column table (ID, category, SPACE, definition) with ≤40 data rows.
+- `dev-metrics list --verbose` — stdout additionally includes formula + prereqs + proxy disclosures per metric.
+- `dev-metrics list --json` — stdout is valid JSON `{ metrics: [...] }`; byte-identical to `runCatalog()`.
+
+**Implementation** (`src/cli/query/commands/list.ts`):
+- Reads from the registry directly (no DB needed; but still routes through `runCommand` for consistent error/format handling).
+- Category derivation: existing registry entries already have a category-ish field or a prefix (dora_, pr_cycle_, etc.); group accordingly. If registry lacks an explicit category, derive from the metric-id prefix.
+
+### 4. `trend` command
+
+**Tests first** (`src/cli/query/commands/trend.test.ts`):
+- `dev-metrics trend pr_cycle_pickup --percentile p85 --weeks 12` — exit 0, 12 rows of `weekStart | value`.
+- `dev-metrics trend dora_lt --percentile p50 --weeks 8` — 8 rows.
+- `dev-metrics trend flow_throughput --weeks 4` — 4 rows; p50 is the default percentile.
+- `dev-metrics trend unsupported_metric` — exit 2 (unknown or not-trend-supported).
+- `dev-metrics trend pr_cycle_pickup --percentile p85 --json` — JSON shape `{ data: { metric, percentile, weeks, series: [...] } }`.
+
+**Implementation** (`src/cli/query/commands/trend.ts`):
+- Signature: registers `dev-metrics trend <metric>`. Additional options: `--percentile <p>`, `--weeks <n>`.
+- Calls `runTrend(db, scope, cfg, { metric, percentile, weeks })` from `src/query/handlers.ts`.
+- Validates metric id supports trends (lookup against registry's trend-eligible subset) — throws `UsageError` otherwise.
+
+### 5. `pr` command
+
+**Tests first** (`src/cli/query/commands/pr.test.ts`):
+- `dev-metrics pr 12345` against seeded data — exit 0, stdout contains PR metadata (number, title, author, reviews summary, timeline length).
+- `dev-metrics pr notanumber` — exit 2 (usage error).
+- `dev-metrics pr 99999999` (missing) — exit 2 or 0 with empty envelope (match what `/api/pulls/:id` does today — verify during impl).
+- `dev-metrics pr 12345 --json` — JSON body byte-identical to `/api/pulls/12345`.
+
+**Implementation** (`src/cli/query/commands/pr.ts`):
+- Signature: `program.command('pr <id>')`.
+- Calls `loadPullRequestDetail(db, id)` from plan 1.
+- Table renderer: key-value-pairs style (PR title, author, state, merged-at, reviews: N, comments: M, timeline: K events).
+
+### 6. `issue` command
+
+**Tests first** (`src/cli/query/commands/issue.test.ts`):
+- `dev-metrics issue ACME-123` — exit 0, stdout contains issue key, summary, status, changelog count.
+- `dev-metrics issue malformed` — exit 2.
+- `dev-metrics issue ACME-999999` (missing) — match `/api/issues/:key` behavior.
+- `dev-metrics issue ACME-123 --json` — JSON byte-identical to `/api/issues/ACME-123`.
+
+**Implementation** (`src/cli/query/commands/issue.ts`):
+- Signature: `program.command('issue <key>')`.
+- Calls `loadIssueDetail(db, key)`.
+
+### 7. `scope` / `boards` / `catalog` commands
+
+**Tests first** (`src/cli/query/commands/meta.test.ts` — one test file for all three meta commands):
+- `dev-metrics scope --from 2026-01-01 --to 2026-04-01` — exit 0, stdout contains key-value pairs (repos, teams, date range, row counts).
+- `dev-metrics scope --json` — JSON byte-identical to `/api/scope-summary`.
+- `dev-metrics boards` — exit 0, stdout contains a table of boardId + boardName + project.
+- `dev-metrics boards --json` — JSON byte-identical to `/api/boards`.
+- `dev-metrics catalog` — exit 0, stdout is the same catalog as `list` without the per-metric friendly formatting (raw registry dump).
+- `dev-metrics catalog --json` — JSON byte-identical to `/api/metrics/catalog`.
+
+**Implementation** (`src/cli/query/commands/scope.ts`, `boards.ts`, `catalog.ts`):
+- Each is ~20 lines: parse flags, call the shared handler, format. `catalog` doesn't need DB.
+
+### 8. Per-metric `--help`
+
+**Tests first** (`src/cli/query/help.test.ts`):
+- `formatMetricHelp('dora_lt')` contains the definition, formula, prereqs, proxy disclosure, SPACE letters, and an example invocation `dev-metrics get dora_lt --from 30d`.
+- `formatMetricHelp('unknown_id')` returns a "No such metric" message (plus a pointer to `dev-metrics list`).
+- When user runs `dev-metrics get dora_lt --help`, commander's help output includes the output of `formatMetricHelp('dora_lt')` as an appended help section.
+
+**Implementation** (`src/cli/query/help.ts`):
+- Signature: `export function formatMetricHelp(metricId: string): string`.
+- Reads from registry, renders a multi-line string: headings "Definition", "Formula", "Prerequisites", "Proxy", "SPACE", "Example".
+- Wire into commander via `.addHelpText('after', formatMetricHelp(metricId))` on the `get`/`trend` subcommands, resolved at help-invocation time (commander passes the metric id via the `command` arg).
+
+### 9. Anti-pattern guardrail test
+
+**Tests first** (`src/cli/query/register.test.ts`):
+- `registerQueryCommands(new Command())` — walk the resulting command tree, iterate every subcommand + option, assert none match the denylist: `--engineer`, `--by-user`, `--by-author`, `--rank`, `--ranked`, `--per-engineer`, `--leaderboard`.
+- The assertion runs on the actual live command registry, not a mock — so adding a forbidden flag in any future change fails this test.
+
+**Implementation** (`src/cli/query/register.ts`):
+- `export function registerQueryCommands(program: Command): void` — calls each `register{Get,List,Trend,Pr,Issue,Scope,Boards,Catalog}Command`.
+- The guardrail test imports `registerQueryCommands` and inspects the registered commands/options.
+
+### 10. Wire into `src/cli/index.ts`
+
+**Tests first** — covered by the command-level integration tests above (they invoke `buildProgram()` and assert command presence).
+
+**Implementation** (`src/cli/index.ts`):
+- Add `import { registerQueryCommands } from './query/register.js';`.
+- Call `registerQueryCommands(program)` after the existing `registerMaintenanceCommand(program)`.
+
+### 11. Documentation updates
+
+- `README.md`: add a "Query CLI" section between "Quickstart" and "Commands". Include the canonical worked example (`dev-metrics get dora --from 30d --team platform`), a one-liner that points to `dev-metrics list`, and a note that `serve` is not required for queries.
+- `docs/metrics.md`: for each of the 36 metrics, append an "Example" subsection with the `dev-metrics get <id> ...` invocation.
+- `docs/architecture.md`: add a "Two entry points: HTTP + CLI" subsection noting that both funnel through `src/query/handlers.ts` via the shared envelope layer.
+- `docs/anti-patterns.md`: append an audit-log entry confirming the CLI ships with zero per-engineer leaderboard verbs; link to the guardrail test.
+- `CHANGELOG.md`: add `### Added (spec 004 plan 3 — cli-commands)` under `[Unreleased]` listing each new subcommand + the headline UX win ("no more curl + jq for terminal queries").
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/cli/query/run-command.test.ts` — 5 tests (error → exit-code mapping).
+- [ ] `src/cli/query/commands/get.test.ts` — 7 tests.
+- [ ] `src/cli/query/commands/list.test.ts` — 3 tests.
+- [ ] `src/cli/query/commands/trend.test.ts` — 5 tests.
+- [ ] `src/cli/query/commands/pr.test.ts` — 4 tests.
+- [ ] `src/cli/query/commands/issue.test.ts` — 4 tests.
+- [ ] `src/cli/query/commands/meta.test.ts` — 6 tests (scope + boards + catalog, two each).
+- [ ] `src/cli/query/help.test.ts` — 3 tests (per-metric `--help`).
+- [ ] `src/cli/query/register.test.ts` — 1 big guardrail test.
+
+### Integration tests
+- [ ] Byte-equality integration test in `src/cli/query/commands/get.test.ts`: for a fixed scope against a seeded DB, the CLI's JSON output for `dora` matches the HTTP response body for `/api/metrics/dora` byte-for-byte. Anchors AC #8.
+
+### Acceptance tests
+- [ ] `pnpm test:run` green (all new tests + existing tests).
+- [ ] `pnpm typecheck` green.
+- [ ] `pnpm lint` green.
+- [ ] `pnpm build` green.
+- [ ] Smoke test: `pnpm dev-metrics list` prints within one screen; `pnpm dev-metrics get dora --from 30d` returns data from the seeded DB; `pnpm dev-metrics get dora --json | jq .data` works.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. Eight subcommands (`get`, `list`, `trend`, `pr`, `issue`, `scope`, `boards`, `catalog`) are registered on the commander program and discoverable via `dev-metrics --help`.
+2. `dev-metrics get <metric>` works for every metric id present in the registry; unknown id → exit 2.
+3. `dev-metrics list` prints a 4-column catalog of ≤40 rows; `list --verbose` extends with formula + prereqs + proxy; `list --json` emits raw catalog JSON.
+4. `dev-metrics trend <metric> --percentile p85 --weeks 12` emits a 12-row trend; unsupported metrics → exit 2.
+5. `dev-metrics pr <id>` / `dev-metrics issue <key>` emit drill-through details; `--json` output is byte-identical to the corresponding HTTP route body.
+6. `dev-metrics scope`, `boards`, `catalog` emit the same shape as `/api/scope-summary`, `/api/boards`, `/api/metrics/catalog` respectively.
+7. The CLI's JSON envelope for `get <metric>` is **byte-identical** to the HTTP route body for the same filters (verified by an integration test). Anchors spec AC #8.
+8. `--json` / `--table` / `--csv` explicitly override TTY auto-detection.
+9. Filter flags (`--from`, `--to`, `--repos`, `--jira-projects`, `--team`, `--include-bots`, `--business-hours`, `--board-id`) parse correctly, map 1:1 to `MetricScope`, and honour `DEV_METRICS_*` env overrides.
+10. `--from` defaults to 30 days ago; `--to` defaults to now.
+11. Exit codes: `0` success; `1` unexpected; `2` misuse; `3` prereq missing; `4` DB not initialised.
+12. n-badge renders inline in table output (🟢/🟡/🔴 or `OK`/`!`/`!!`) and appears as `sampleN` in JSON output.
+13. Prereq warnings appear on stderr (verified by spying stderr in tests); stdout stays clean.
+14. Color is applied only when `stdout.isTTY && !process.env.NO_COLOR` (verified by TTY-spy tests).
+15. `dev-metrics <metric> --help` surfaces definition, formula, prerequisites, proxy disclosure, SPACE dimensions, and an example invocation.
+16. `src/cli/query/register.test.ts` — the commander-registry guardrail — passes; no subcommand or option matches the leaderboard denylist.
+17. `pnpm build` passes.
+18. `pnpm test:run` passes.
+19. `pnpm lint` passes.
+20. All documentation listed in this plan's Documentation Impact has been updated.
+21. All new/modified code has corresponding tests.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `README.md` | Add "Query CLI" section between "Quickstart" and "Commands". Include worked example (`dev-metrics get dora --from 30d --team platform`), note that `serve` is not required, point to `dev-metrics list`. |
+| `docs/metrics.md` | For each of the 36 metrics, append an "Example" line showing the `dev-metrics get <id> ...` invocation. |
+| `docs/architecture.md` | Add "Two entry points: HTTP + CLI" subsection explaining both funnel through `src/query/handlers.ts`. |
+| `docs/anti-patterns.md` | Append audit-log entry confirming the CLI ships with zero per-engineer leaderboard verbs; reference the commander-registry guardrail test. |
+| `CHANGELOG.md` | Add `### Added (spec 004 plan 3 — cli-commands)` entry under `[Unreleased]` listing all eight subcommands, `<metric> --help`, the guardrail, and the core value prop. |
+
+---
+
+## Out of Scope (this plan)
+
+- Shared query-handler layer extraction (plan 1, prerequisite).
+- Output formatters, filter parser, date DSL, exit-code enum (plan 2, prerequisite).
+- **Remote CLI client** (spec-level out-of-scope).
+- **Interactive REPL** (spec-level out-of-scope).
+- **Metric-diffing** across windows (spec-level out-of-scope).
+- **Alerting / threshold DSL** (spec-level out-of-scope).
+- **Mutation commands** beyond existing admin subcommands (spec-level out-of-scope).
+- **Inline `--jq`** flag (spec-level out-of-scope — users pipe to system `jq`).
+- **Shell completion** (spec-level out-of-scope — defer unless commander's built-in is effortless).
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 — 8 subcommands registered (list, get, trend, pr, issue, scope, boards, catalog); asserted by `register.test.ts`
+- [x] AC #2 — `get <metric>` works for all 36 registry ids (explicit dispatch + prefix fallback to parent group)
+- [x] AC #3 — `list` catalog (`runList` test); `--verbose` + `--json` covered
+- [x] AC #4 — `trend` with percentile + weeks (`trend.test.ts` — 5/5 green)
+- [x] AC #5 — `pr` / `issue` drill-through (`pr.test.ts` + `issue.test.ts` — 8/8 green; both byte-identical to HTTP)
+- [x] AC #6 — `scope` / `boards` / `catalog` match HTTP shapes (`meta.test.ts` — 6/6 green, all byte-identical to HTTP)
+- [x] AC #7 — byte-equality asserted by `get.test.ts` "CLI JSON output matches HTTP /api/metrics/dora byte-for-byte"
+- [x] AC #8 — `--json` / `--table` / `--csv` format overrides; TTY-aware default
+- [x] AC #9 — filter flags (`-f`, `-t`, `--repos`, `--jira-projects`, `--team`, `--include-bots`, `--business-hours`, `--board-id`) + env overrides via `parseCliFilters`
+- [x] AC #10 — `--from` defaults to 30 days ago, `--to` to now (plan 2 parser)
+- [x] AC #11 — exit codes 0/1/2/3/4 mapped via `runCommand` + `UsageError` / `PrereqMissingError`
+- [x] AC #12 — n-badge rendered in table via `formatNBadge`; `sampleN` in JSON envelope
+- [x] AC #13 — prereq warnings go to stderr via `stderrSink` (asserted by `table.test.ts`)
+- [x] AC #14 — color only when `stdout.isTTY && !NO_COLOR` via `shouldUseColor` (plan 2)
+- [x] AC #15 — `<metric> --help` surfaces definition/formula/prereqs/proxy/SPACE/example (`help.test.ts` + smoke test)
+- [x] AC #16 — commander-registry guardrail (`register.test.ts` — 2/2 green; denylist enforced)
+- [x] AC #17 — `pnpm build` passes
+- [x] AC #18 — `pnpm test` passes (117 test files / 687 tests / 1 skipped)
+- [x] AC #19 — `pnpm lint` passes (biome clean on 173 files)
+- [x] AC #20 — docs: README Query CLI section, 33 metric examples in metrics.md, architecture.md "Two entry points" subsection, anti-patterns.md audit log entry, CHANGELOG entry
+- [x] AC #21 — every new source file has a paired `*.test.ts`

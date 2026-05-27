@@ -1,0 +1,183 @@
+---
+id: 005
+slug: jira-github-stitching
+level: spec
+title: Jira ↔ GitHub stitching — robust, provenance-tracked links between Jira issues and GitHub PRs / commits
+created: 2026-04-18
+status: done
+---
+
+# 005: Jira ↔ GitHub stitching — robust, provenance-tracked links between Jira issues and GitHub PRs / commits
+
+## Problem & Motivation
+
+Specs 001–004 ingest GitHub and Jira as two independent data lakes. Every metric, drill-through, and query command in the platform treats them as disjoint: PRs don't know which tickets they implement; tickets don't know which PRs ship them. A user asking obvious questions like "which PRs ship this epic?", "which tickets did this release close?", or "where's the code for ACME-6683?" gets no answer from the tool today.
+
+Measurement on a live DB after a fresh sync shows the linking signal is abundantly present in the data we already have: **87 %** of PRs carry a Jira key in at least one of branch name, title, body, or commit messages; the remaining 13 % are genuine non-ticketed chores (release PRs, pipeline fixes, dependency bumps). The gap is not signal — it's that nothing extracts, corroborates, stores, or queries the link.
+
+A naive regex over all four signals would technically work but is fragile. The user base we're building for (seasoned engineers who look at dashboards sceptically) will quickly find false positives — `UTF-8`, `RFC-2119`, `ISO-8601`, `CVE-2023-1234`, version strings like `node-20`, Jira-key-shaped tokens inside code blocks or URLs — and lose trust in every metric that derives from the link. Atlassian's own first-party linker, while authoritative, is unusable on this tenant (`pullRequests: []` in the dev-status response) and in general is an undocumented internal API.
+
+This spec adds a first-class linking layer built for robustness: a project-key allowlist derived from what we've actually synced, tiered confidence rooted in signal strength and context, per-link provenance so every join is explainable, and a design that refuses to link on weak evidence rather than show a confidently wrong edge. The output is a foundation downstream metrics, drill-throughs, and future UI surfaces can join on without inheriting regex-fragility debt.
+
+---
+
+## Goals
+
+1. Every synced PR and commit that legitimately references a Jira issue is linked to that issue, with the link tagged by which signal produced it and how confident we are in it.
+2. A PR or commit that *looks* like it references an issue but doesn't (false-positive tokens, code-block references, URL fragments, cross-project name collisions) is left unlinked.
+3. Multi-issue PRs (epics with sub-task references, PRs touching multiple tickets) link to **every** matching issue — the model is many-to-many from the start.
+4. A "primary" issue is picked per PR via a deterministic, documented heuristic so that single-ticket reports don't have to aggregate.
+5. Every link is explainable. A user can ask "why is this PR linked to ACME-6683?" and get a precise answer: which signal (branch / title / body / commit message / commit footer / dev-status API), at what confidence, with the matched context.
+6. The feature surfaces both directions in the existing CLI: `dev-metrics issue <key>` shows linked PRs; `dev-metrics pr <id>` shows linked issues. Drill-through envelopes on both sides carry the link list with source and confidence intact.
+7. The linking layer is queryable as a standalone surface for ad-hoc joins ("what PRs ship this epic?"), consistent with the envelope shape used by other query commands.
+8. Adding a new Jira project or re-syncing historical data never silently breaks existing links or creates stale ones — relinking is idempotent and auditable.
+
+---
+
+## Non-goals
+
+- **Not a web UI feature in this spec.** The web dashboard is not modified; a later spec can consume the link tables.
+- **Not a metric rewrite.** Existing DORA, PR-cycle, flow, and sprint metrics are not re-derived on top of links in this scope. They continue to operate on their current data. The link surface stands on its own.
+- **Not multi-tracker.** Linear, Shortcut, GitHub Issues, and other trackers are out of scope. The extractor architecture must not preclude them later, but no code ships for them here.
+- **Not a Smart Commits implementation.** Commit comments, transitions, and time logs posted back to Jira (`#comment`, `#transition`, `#time`) are not ingested or emulated. This is a read-only linking layer.
+- **Not an issue-deduplication or merge tool.** Issues that cover the same piece of work (parent epic + sub-task, or two tickets filed for the same bug) are linked to PRs independently and are not themselves merged.
+- **Not a webhook / push-based surface.** Links are derived at sync time, not streamed live. A user who wants up-to-the-minute freshness re-runs sync.
+- **Not a non-Jira key extractor.** GitHub issue numbers (`#1234`, `Fixes #1234`), Linear IDs, Shortcut IDs are not extracted here.
+
+---
+
+## Constraints
+
+- **Zero regex-only matches.** No link is produced unless the matched key passes a project-key allowlist derived from `jira_projects` rows actually present in the DB. Unknown project prefixes never yield a link, regardless of regex shape.
+- **Case normalisation with provenance.** Lowercase and mixed-case matches (`Acme-6662`) are accepted and normalised to uppercase before allowlist check, but are recorded as weaker confidence than matches that were already uppercase.
+- **Context-aware extraction.** Before matching PR bodies or commit bodies, substrings that live inside triple-backtick fences, inline backticks, or URL-looking tokens are stripped. A key inside a code block or a URL path never yields a link.
+- **Word-boundary discipline.** A match must be flanked by characters that can't extend it into something else. `ACME-1234567890` is not a match for `ACME-12345`; `SUPERACME-123` is not a match for `ACME-123`.
+- **Multi-key PRs are first-class.** The schema and extraction pipeline treat one-PR-to-many-issues as the default case, not an edge case.
+- **Per-link provenance is load-bearing.** Every link row carries: which signal produced it, the confidence tier, and the exact matched substring / context snippet. Queries can filter by source or confidence.
+- **Idempotent re-extraction.** Running the link extraction twice on the same inputs produces the same links. Re-syncing PRs or commits updates links without duplicating them or leaving stale rows behind.
+- **Configurable dev-status API side-channel.** The Atlassian dev-status API is used only when the user opts in via config. It is never a primary source — it corroborates, it never establishes a link on its own against signals we already rejected locally.
+- **Soft-FK on issue key.** Links reference Jira issues by key (text), not by internal issue ID, because extraction can produce valid keys for issues that were never (yet) synced — the link should survive until a later sync hydrates the issue row.
+- **Anti-pattern stance preserved.** Nothing in this spec introduces a per-engineer leaderboard, a per-engineer link-count ranking, or any other view that surfaces linkage as a productivity signal per individual. Links are properties of work units (PRs, commits, issues), not people.
+
+---
+
+## User stories / Requirements
+
+As an **operator drilling through a single Jira issue**:
+
+- `dev-metrics issue ACME-6683` shows me which PRs and commits are linked to the issue, with their source (branch / title / body / commit / dev-status) and confidence tier (strong / medium / weak).
+- The output makes it obvious *why* each link exists — I can point at any edge and see the matched substring.
+- Links at `weak` confidence are visually distinguished so I know to verify them before trusting them.
+
+As an **operator drilling through a single PR**:
+
+- `dev-metrics pr 3891` shows me the list of Jira issues this PR references, with the same source + confidence + context info.
+- If the PR references multiple issues (primary + sub-tasks, or two parallel tickets), I see them all and the designated "primary" is marked.
+- If the PR looks like it should reference a ticket but was correctly left unlinked (code-block false positive, cross-project token), I can see why the link was rejected — at least at debug-level output.
+
+As a **report writer or script**:
+
+- `dev-metrics links --issue ACME-6683` emits the link list as the same JSON envelope shape as every other query command — pipeable, greppable, jq-friendly.
+- `dev-metrics links --pr 3891` mirrors it from the PR side.
+- Both accept standard `--min-confidence {strong|medium|weak}` scoping so I can tighten or loosen the linking rules per query without re-running sync.
+- The envelope tells me the extraction version, so if I re-run the same query after the extractor is improved, I can tell.
+
+As an **operator who just added a new Jira project to the config**:
+
+- Running `dev-metrics sync` once does the right thing: links get extracted for the new project's keys, and old PRs that have always referenced the new project's keys now light up as linked.
+- No manual "reindex" step is required for the common case, but a `dev-metrics maintenance relink` command exists for rebuilding all links from `raw_json` when I change extraction rules or recover from corruption.
+
+As a **curator auditing the link quality**:
+
+- I can see aggregate stats: how many PRs are linked vs unlinked, how many links fall in each confidence tier, which sources contributed most, how many links were rejected by which filter (code-block, URL, case, allowlist).
+- These numbers give me a signal for whether the extractor is drifting or whether our commit-hygiene discipline is degrading.
+
+---
+
+## Research Notes
+
+- Atlassian's first-party detector **requires uppercase** and matches anywhere in branch/commit/title/body. Lowercase (`jra-123`) is rejected outright. Project-key correctness is the only documented false-positive safeguard. ([Reference work items in dev spaces](https://support.atlassian.com/jira-software-cloud/docs/reference-issues-in-your-development-work/))
+- **Smart Commits** further require the key at the **start** of the commit message, and interpret trailing `#comment`, `#transition`, `#time` directives. Our ingest does not need to act on those directives, but their syntax is a useful hint that a prefix match is a higher-signal source than a mid-string match. ([Atlassian Smart Commits docs](https://support.atlassian.com/jira-software-cloud/docs/process-issues-with-smart-commits/))
+- **Dev-status API** (`/rest/dev-status/latest/issue/detail`) returns `branches`, `commits`, `pullRequests`, `builds`, `deployments`, `feature flags`. On our current tenant, `pullRequests` is empty (the Atlassian GitHub app emits branch + commit events but not PR events). Usable as a corroborator for branches/commits; useless as a PR source. Endpoint is internal / undocumented. ([Atlassian community Q&A on dev-status fetching](https://community.atlassian.com/forums/Jira-questions/Fetching-Git-Commits-and-Branches-of-an-Issue-from-Jira/qaq-p/1736135))
+- **Conventional Commits footers** (`Refs: KEY-123`, `Closes: KEY-123`) are a documented, parseable format derived from the Git trailer convention. Well-known parser bug: if a body line accidentally matches the trailer shape, parsers can misclassify body as footer. Worth treating trailer-style lines as *higher* confidence but not *exclusive* — match both footer-style and free-body occurrences. ([Conventional Commits 1.0](https://www.conventionalcommits.org/en/v1.0.0/), [conventional-changelog footer-parsing bug](https://github.com/conventional-changelog/conventional-changelog/issues/773))
+- **Known false-positive corpus** from OSS security-tool discussions: `UTF-8`, `HTTP-2`, `ISO-8601`, `RFC-2119`, `CVE-2023-1234`, version tags like `postgres-14` / `node-20`, SHAs that happen to contain digit runs. Allowlist-based filtering is the only defense that scales. ([gitleaks false-positive thread](https://github.com/gitleaks/gitleaks/issues/531))
+- **Existing OSS linkers** (`jira-prepare-commit-msg`, `jira-committer`, GitHub Actions "Pull Request Ticket Check") are all client-side hooks or CI checks. None offers a reusable ingest-time extraction library. The regex patterns they use are informative but not importable. ([jira-prepare-commit-msg](https://github.com/bk201-/jira-prepare-commit-msg), [PR Ticket Check Action](https://github.com/marketplace/actions/pull-request-ticket-check-action))
+- **Platform anti-pattern precedents** (docs/anti-patterns.md) require that linked data never becomes a per-engineer ranking surface. Our link schema, query command, and drill-through outputs honour this by attaching links to work units, not people.
+
+---
+
+## Open Source Decisions
+
+| Tool | Solves | Decision | Reason |
+|------|--------|----------|--------|
+| [jira-prepare-commit-msg](https://github.com/bk201-/jira-prepare-commit-msg) | Client-side commit-msg injection | **Skip** | Husky git-hook; not an ingest-time library. Wrong direction and shape. |
+| [jira-committer](https://www.npmjs.com/package/jira-committer) | Client-side commit-msg injection | **Skip** | Same category as above. |
+| [Pull Request Ticket Check Action](https://github.com/marketplace/actions/pull-request-ticket-check-action) | CI-side "does this PR mention a ticket?" gate | **Skip** (borrow allowlist pattern) | GitHub Action, not a library; regex and allowlist approach are worth borrowing in concept. |
+| [conventional-commits-parser](https://github.com/conventional-changelog/conventional-commits-parser) | Generic Conventional-Commits body/footer parser | **Skip** | Parser is general-purpose and has the known body/footer ambiguity bug. Our footer-style extraction is narrow enough to do directly. |
+| [Atlassian dev-status API](https://support.atlassian.com/jira-cloud-administration/docs/use-the-github-for-jira-app/) | Authoritative linked branches/commits from Jira's side | **Use (opt-in, corroborator only)** | Live-tested; reliable for branches + commits. Internal / undocumented, so never a primary source. |
+
+Net: build the extractor in-project. No new runtime dependencies. The dev-status API is consumed via the existing Jira client surface with a config toggle.
+
+---
+
+## Strategic decisions
+
+1. **Mandatory project-key allowlist.** Links are produced only for keys whose prefix matches a project already ingested into `jira_projects`. This is the single most effective false-positive defence and makes the system self-scoping — adding a Jira project to sync automatically widens link coverage with no regex edits.
+2. **Tiered confidence {strong, medium, weak}** rather than a binary linked/unlinked or a numeric score. Tiers are load-bearing: queries default to `>= medium`; weak links exist for debugging and curation but are never shown by default. A numeric score was considered and rejected — hard to calibrate, hard to explain, hard to migrate.
+3. **Multi-key, many-to-many by default.** One PR can link to many issues; one issue to many PRs. A deterministic `primary_issue_key` heuristic picks one per PR for single-ticket UX (branch > title > body > most-frequent-in-commits), but the schema does not constrain to one.
+4. **Per-link provenance is schema-level.** Every link row carries `source` (branch / title / body / commit_msg / commit_footer / dev_status_api), `confidence` tier, and an extraction-context snippet. Debuggability is a first-class property, not a log-level afterthought.
+5. **Context-aware extraction.** PR bodies and commit bodies are pre-stripped of code fences, inline code, and URL-looking substrings before matching. Cheap, fast, kills the long tail of obvious false positives (keys inside URLs like `.../issues/ABC-123`, keys inside stack traces, keys inside config snippets).
+6. **Case-insensitive match, uppercase storage, case-as-confidence.** `Acme-6662` and `ACME-6662` both match; both store as `ACME-6662`; the formerly-lowercase one records a lower confidence. Aligns with Atlassian's first-party behaviour while not losing Polish-keyboard variants.
+7. **Dev-status API is an opt-in corroborator.** Off by default. When enabled, contributes `strong`-tier links for branches and commits only (PR-corroboration is silently skipped on tenants where the API returns empty). Never establishes a link that the local signal rejected.
+8. **Soft-FK on issue key** (text, not a FK-enforced id). An extracted key that doesn't yet correspond to a synced issue still produces a link row; a later sync hydrates the issue. Avoids circular FK ordering constraints and handles archived / out-of-project-window issues gracefully.
+9. **Two junction tables, not one polymorphic.** `jira_issue_pr_links` and `jira_issue_commit_links` are separate — cleaner indexes, cleaner queries, cheaper migrations, no discriminator column to maintain.
+10. **Incremental at sync, full rebuild on demand.** Link extraction runs on every PR and commit upsert during sync — no separate pass, no separate watermark. A `maintenance relink` command exists for rebuilding from `raw_json` when rules change or recovery is needed.
+11. **CLI drill-through integration is in-scope; web UI is out.** The `issue <key>` and `pr <id>` drill-throughs plus a new `links` surface ship in this spec. Dashboards, metric rewiring, and richer UI happen in a subsequent spec.
+12. **Jira-only for v1. Extensible by design.** The extractor's allowlist-driven shape lets a future spec add Linear / Shortcut / GitHub-issue sources without reshaping the schema. Nothing Jira-specific leaks into the junction tables beyond the `issue_key` text format.
+
+---
+
+## Acceptance Criteria (outcome-level)
+
+1. After a fresh sync, every PR and commit that references a Jira key in branch, title, body, or commit message **and** whose key prefix matches a synced `jira_projects` row produces at least one link in the appropriate junction table.
+2. No link is ever produced for a Jira-key-shaped token whose prefix is not in the project allowlist — including obvious decoys (`UTF-8`, `HTTP-2`, `RFC-2119`, `CVE-2023-1234`, version strings).
+3. No link is ever produced from a key found only inside a triple-backtick code fence, inline backtick span, or URL substring of a PR body or commit body.
+4. A link produced from a case-insensitive match of a mixed-case or lowercase occurrence is recorded at lower confidence than a link produced from an already-uppercase occurrence of the same key.
+5. A PR that legitimately references multiple Jira issues links to **every** matching issue, not just one. Exactly one of those links is tagged as the primary.
+6. The primary selection is deterministic and documented: branch > PR title > PR body > most-frequent across the PR's commit messages, with a stable tie-break. Re-running the extractor yields the same primary.
+7. Running extraction twice on unchanged inputs produces byte-identical link rows — same set, same source, same confidence, same context snippet.
+8. `dev-metrics issue <key>` output includes the list of linked PRs and commits with source + confidence + context snippet, sorted so the most recent and highest-confidence links surface first.
+9. `dev-metrics pr <id>` output includes the list of linked Jira issues with source + confidence + context snippet; the primary issue is marked.
+10. A new `dev-metrics links` command accepts `--issue <key>` or `--pr <id>` and emits the same envelope shape as other query commands, with `--min-confidence` supported and defaulting to `medium`.
+11. An operator who opts into the dev-status API via config sees **corroborating** `strong`-tier links added for branches and commits on tenants where the API populates that data. The feature is silent (no errors, no empty links) on tenants where the API returns empty.
+12. `dev-metrics maintenance relink` rebuilds every link from stored `raw_json` without requiring a re-sync, is idempotent, and reports counts per source / confidence tier when complete.
+13. A debug-level output mode or command exposes rejected-match diagnostics: which tokens were stripped by code-block filter, which were rejected by allowlist, which were demoted for case. Audit is possible without re-running against GitHub / Jira.
+14. Adding a new Jira project to the sync config and running sync once retroactively produces links for any previously-synced PR or commit that matches the new project's key prefix — without a manual relink step for the common case.
+15. Removing a Jira project from the sync config does **not** silently delete its already-produced links. The user is told what would be orphaned and must run an explicit cleanup command to remove them.
+16. Aggregate link-quality stats are exposed via a query command — totals per confidence tier, per source, per-project link counts, and counts of rejected matches per reason. Numbers are internally consistent (sums reconcile).
+17. No new view, CLI command, or query in this spec surfaces per-engineer link counts, rankings, or any leaderboard-shaped aggregation.
+
+---
+
+## Documentation Impact (high-level)
+
+- `README.md` — add a "Linked work" section describing what the stitching layer does, its confidence tiers, and the CLI surface for querying links.
+- `CHANGELOG.md` — add an entry for the new link tables, the `links` query command, the `maintenance relink` command, and the optional dev-status API toggle.
+- `docs/architecture.md` — extend the data-flow diagram to show the link extraction step sitting between ingest and the metrics/query layer; describe the allowlist-driven extractor and its provenance contract.
+- `docs/sync.md` — document that links are produced at sync time, the new extractor pre-pass, and what triggers re-extraction; describe the `maintenance relink` escape hatch.
+- `docs/anti-patterns.md` — audit-log entry confirming the link surface ships with no per-engineer ranking verbs and links attach to work units, not people.
+- `docs/configuration.md` — document the optional dev-status API toggle and its behaviour on empty-PR tenants.
+- `dev-metrics.config.example.yaml` — add the new config keys (dev-status opt-in, any extractor tunables) with explanatory comments.
+
+---
+
+## Out of Scope
+
+- Modifying existing DORA / PR-cycle / flow / sprint metric computations to consume the link tables.
+- Modifying the web dashboard (charts, drill-through panels, issue pages) to render the link data.
+- Linear, Shortcut, GitHub-Issues, or other tracker sources for extraction.
+- Webhook-driven real-time linking. Links are sync-time only.
+- Posting comments / transitions / time-logs back to Jira from commits (Smart Commits semantics).
+- Deduping or merging Jira issues that describe the same work.
+- Any per-engineer aggregation, ranking, or leaderboard over link data.
+- Bi-directional write-back (creating Jira links on the Atlassian side from our computed edges).

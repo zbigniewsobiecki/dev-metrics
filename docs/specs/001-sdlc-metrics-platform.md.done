@@ -1,0 +1,226 @@
+---
+id: 001
+slug: sdlc-metrics-platform
+level: spec
+title: SDLC Metrics Platform — GitHub + Jira analytics with bottleneck & outlier detection
+created: 2026-04-17
+status: done
+---
+
+# 001: SDLC Metrics Platform — GitHub + Jira analytics with bottleneck & outlier detection
+
+## Problem & Motivation
+
+Product and engineering leadership needs a defensible, data-backed way to understand how the team actually works — where cycle time pools up, which PRs stall, which work items are anomalous, and whether throughput is keeping up with WIP. Today that analysis happens ad-hoc in spreadsheets, relies on whatever the Jira dashboard happens to show, or depends on commercial tools (LinearB, Jellyfish, Swarmia) whose pricing and data-handover policies don't fit our scope.
+
+The signal we need is sitting in two places: **GitHub** (PRs, reviews, commits, comments, timeline events, deployments, check runs) and **Jira** (issues, changelog of every status/assignee/sprint transition, comments, worklogs, board configurations). The raw data is accessible via public APIs. What's missing is (a) a reliable way to pull it into one place we control and (b) a trustworthy set of analytics on top that reflect the established state of the art — DORA, flow framework, SPACE — rather than vanity metrics.
+
+This platform exists to close that gap: a local-first tool that ingests raw GitHub + Jira data into a SQLite database on the operator's machine, then serves a local web UI with the metrics and outlier/bottleneck surfaces that actually inform team decisions. It must be honest about its own limitations (which metrics are derived from proxies, which definitions were chosen), and it must refuse to support anti-patterns the literature warns against (individual-level performance rankings, goodhartable single-number scores, means on right-skewed distributions).
+
+---
+
+## Goals
+
+1. **Ingest GitHub + Jira raw data reliably** — one CLI command syncs a given timeframe / set of repositories / Jira projects into a local SQLite database. Re-running is idempotent and incremental.
+2. **Compute a defensible core metric set** — DORA four keys, PR cycle time breakdown, flow metrics (velocity, cycle time, flow efficiency, WIP, distribution), review coverage and depth, reopen/revert rates, hotspots, outlier lists. All definitions documented in the UI next to each metric.
+3. **Provide a local web dashboard** — served by the tool itself, filterable by timeframe, project/repo, team, and work type. No cloud, no shared service.
+4. **Surface bottlenecks and outliers** — operational views that highlight stale PRs, aging tickets, oversized PRs, review-pickup hotspots, and tickets stuck beyond historical P85 per column.
+5. **Be honest about provenance** — every metric shows its definition, the proxy it uses where applicable, the sample size, and a warning where prerequisites for accuracy aren't met.
+6. **Respect the anti-patterns** — team-level aggregation by default; individual-level views exist only for operational outlier triage, explicitly labeled as such and never ranked.
+
+---
+
+## Non-goals
+
+- Not a cloud-hosted SaaS. No multi-tenant deployment, no shared database.
+- Not a performance-management or individual-ranking tool. No engineer leaderboards, no commit-count metrics.
+- Not a real-time dashboard. Polling cadence of 5–15 minutes is acceptable; webhooks are not in scope for v1.
+- Not a replacement for incident management, retro tooling, or roadmap planning.
+- Not attempting to sync non-GitHub / non-Jira sources in v1 (no GitLab, Bitbucket, PagerDuty, CircleCI, etc.).
+- Not attempting to measure survey-based satisfaction (SPACE "Satisfaction" dimension) — flagged as a known gap.
+- Not trying to be DevLake. If the operator wants a 30-connector enterprise platform, DevLake is the right answer; this tool deliberately trades breadth for a local-first TypeScript-native single-binary experience.
+
+---
+
+## Constraints
+
+- **Runtime:** Node.js 22+ LTS, TypeScript strict mode.
+- **Storage:** SQLite on local filesystem. No external database. Single-user single-machine.
+- **Performance:** Full sync of 10 repos + 5 Jira projects over 1 year of history completes in under 30 minutes on a typical laptop under normal API rate-limit conditions. Incremental sync completes in under 2 minutes.
+- **Rate-limit respect:** Must honor GitHub primary + secondary rate limits and Jira rate-limit headers; retry-after compliance is mandatory, never bypassed.
+- **API currency:** Must use Jira `/rest/api/3/search/jql` (the legacy `/search` endpoint was retired October 2025). Must use Jira's bulk-fetch endpoints where available (issue bulkfetch, changelog bulkfetch) to stay inside the points budget.
+- **Auth:** Credentials stored in OS keychain or a gitignored local file with restrictive permissions. Never committed.
+- **Data fidelity:** Raw API responses stored alongside normalized rows, so fields can be re-derived later without re-fetching.
+- **Definitions-alongside-data:** Every metric rendered in the UI must carry its definition, denominator N, and proxy disclosure.
+- **License:** Open source under a permissive license (MIT or Apache-2.0).
+
+---
+
+## User stories / Requirements
+
+### As the operator (single-user installing the tool)
+
+1. I can install the tool via a single package-manager command and initialize a local project config.
+2. I can configure GitHub and Jira credentials via an interactive `init` flow that writes to a local config and validates the credentials before saving.
+3. I can run `sync` with explicit arguments for timeframe, repositories, and Jira projects. The command reports progress, rate-limit status, and any partial-fetch failures.
+4. I can re-run `sync` idempotently; only data updated since the last watermark is re-fetched.
+5. I can force a full re-sync with an explicit flag when I suspect drift.
+6. I can run `serve` to start the local web UI, opening on `localhost:<port>`.
+
+### As an engineering manager using the dashboard
+
+7. I can filter every view by timeframe, by team, by repository, and by Jira project.
+8. I see DORA four keys for the selected scope, with the exact definition, deploy-signal source, and sample size disclosed next to each number.
+9. I see a PR cycle time breakdown (coding / pickup / review / merge) with median and P85, distinguishing bot PRs.
+10. I see flow metrics — throughput, WIP over time, flow efficiency where computable, Little's-Law sanity check, flow distribution by work type.
+11. I see review health — coverage (fraction with ≥1 non-author review), review depth signals (comments per PR, reviewers per PR, requested-changes rate).
+12. I see quality indicators — reopen rate, revert rate — with the underlying ticket/PR lists accessible.
+13. I see bottleneck views — stale PRs (>N days), aging tickets (time-in-column > historical P85), oversized PRs, reviewer load.
+14. I see outlier lists — PRs and tickets whose size, age, review count, or status-hop count exceeds P95 for their cohort, with one-click drill to the raw item.
+15. I see a hotspots view — files with high churn × complexity proxy, ranked.
+16. For every metric that depends on a proxy (e.g., merges-to-main as deploy signal), I see a badge explaining that the proxy is in use and why.
+17. For every metric where prerequisites aren't met (e.g., Jira board has no "waiting" states so flow efficiency is uncomputable), I see an explicit warning instead of a misleading number.
+18. I can drill from any team-level metric into the underlying work items / PRs, but I **cannot** produce an individual-engineer performance ranking.
+
+### As a team lead investigating a specific concern
+
+19. I can filter outlier lists by assignee for operational triage ("who's blocked"), with the view explicitly labeled as operational rather than performance data.
+20. I can examine a single PR's or ticket's full timeline — every state transition, review, comment, force-push event — reconstructed from the raw data we ingested.
+
+---
+
+## Research Notes
+
+Key findings from pre-spec research that inform the strategic decisions below. Full research outputs are preserved in the commit history of this spec's branch.
+
+- **DORA four keys** (Forsgren/Humble/Kim, *Accelerate*) are the industry standard for deployment performance. Elite thresholds are **descriptive clusters, not targets** — the literature is explicit about not using them as goals. https://dora.dev/
+- **SPACE framework** (Forsgren et al., ACM Queue 2021): productivity is multidimensional; dashboards weighted on activity mislead. Explicit warning against individual-level rollups. https://queue.acm.org/detail.cfm?id=3454124
+- **Flow framework** (Kersten, *Project to Product*; Vacanti, *Actionable Agile Metrics*): cycle time distributions are right-skewed; always use median + P85/P95, never mean. https://flowframework.org/
+- **CHAOSS metric catalog** (https://chaoss.community/metrics/): ~80 standardized metric definitions with stable IDs. Adopting these as our metric identifiers avoids naming debates and makes outputs comparable.
+- **PR cycle time decomposition** (LinearB / GitPrime / Swarmia): coding → pickup → review → merge is the canonical breakdown. Pickup time is the single most actionable metric. Benchmarks: median pickup ~2 hours for high-performing teams.
+- **Goodhart / individual metrics**: *Accelerate* explicitly warns against individual dashboards. Culture dysfunction is the documented consequence. Commercial tools that expose leaderboards are repeatedly flagged in post-mortems of failed measurement programs.
+- **GitHub API**: GraphQL v4 + REST hybrid is the right strategy — GraphQL for PR-centric crawls (reviews/commits/timeline in one shot), REST for `since=` incremental endpoints. Timeline Events API is the only way to reconstruct events like `ready_for_review`, `review_dismissed`, `head_ref_force_pushed`. ETags on every request — 304s don't count against rate limit. https://docs.github.com/en/rest
+- **Jira API**: `/search` retired October 2025; must use `/search/jql` + `nextPageToken`. Two-phase pattern (ID harvest → bulk hydrate) is now canonical. Changelog is the source of truth for flow metrics; bulk changelog endpoint accepts up to 1000 issue IDs per call. `statusCategory.key` normalizes custom workflow statuses. Sprint field has legacy-string and modern-object shapes — must handle both. https://developer.atlassian.com/cloud/jira/platform/rest/v3/
+- **OSS landscape**: DevLake (Apache, Go, MySQL+Grafana) is the incumbent but stack-incompatible with local-SQLite-TypeScript. Middleware (TS+Python, Postgres) has clean DORA definitions worth referencing. Four Keys is dead. GrimoireLab is Elasticsearch-mandatory and GPL-3. Fragile and TicketDash are the closest TS/SQLite analogs but Jira-only. **The local-first TS+SQLite+GitHub+Jira niche is genuinely empty.**
+
+---
+
+## Open Source Decisions
+
+Strategic-level only. Specific version pins and wiring belong in downstream plans.
+
+| Tool | Solves | Decision | Reason |
+|------|--------|----------|--------|
+| [Apache DevLake](https://github.com/apache/incubator-devlake) | Full metrics platform with 30+ connectors | **Skip** | Docker + MySQL + Grafana stack incompatible with local-first TS+SQLite goal. Study its domain schema and connector design; do not run it. |
+| [Middleware](https://github.com/middlewarehq/middleware) | DORA metrics platform | **Skip (reference only)** | Postgres+Redis+Python. Their DORA decomposition page is the best concise reference for Lead Time segmentation. |
+| [Four Keys](https://github.com/dora-team/fourkeys) | DORA reference on GCP | **Skip** | Unmaintained, GCP-only, no Jira. |
+| [GrimoireLab](https://github.com/chaoss/grimoirelab) | CHAOSS-aligned multi-source ingestion | **Skip** | Elasticsearch-mandatory, 8 GB RAM floor, GPL-3. Wrong for a laptop tool. |
+| [CHAOSS metrics spec](https://chaoss.community/metrics/) | Standardized metric vocabulary | **Adopt as reference** | Use CHAOSS IDs as canonical metric identifiers to avoid naming debates and enable interop. |
+| [Octokit (octokit.js ecosystem)](https://github.com/octokit/octokit.js) | GitHub API client | **Use** | Official, TypeScript-native, includes throttling/retry/paginate/graphql plugins. Standard choice. |
+| [jira.js](https://github.com/MrRefactoring/jira.js) | Jira API client | **Use** | Most actively maintained TS client for Jira Cloud; types generated from OpenAPI; covers Platform v3 + Agile. |
+| [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) | SQLite driver for Node | **Use** | Synchronous API, fastest option for single-user local tool. |
+| [drizzle-orm](https://github.com/drizzle-team/drizzle-orm) | TypeScript-first ORM + migrations | **Use** | Schema-as-TS-code, strong types, first-class SQLite support. |
+| Web server framework (Hono or Fastify category) | HTTP serving | **Use a lightweight framework** | Specific choice (Hono vs Fastify) is plan-level. |
+| React + Vite | Frontend build/runtime | **Use** | TS-native, fastest local dev, aligned with rest of stack. |
+| TanStack Query | Client-side data fetching/caching | **Use** | De-facto standard for React data fetching. |
+| Recharts | Charting library | **Use initially** | React-idiomatic, fast to productionize. Swap to Apache ECharts if we outgrow Recharts' chart vocabulary (box plots, calendar heatmaps, sankey). |
+| [simple-statistics](https://github.com/simple-statistics/simple-statistics) | Percentiles, medians, stats | **Use** | Well-maintained TS library. Avoids reimplementing P50/P85/P95 math. |
+| date-fns + date-fns-tz (or luxon) | Date arithmetic + timezone / business-hours math | **Use** | DST-safe working-time calculations are non-trivial; use a library. |
+| CLI framework (commander/clipanion category) | CLI argument parsing and help | **Use a lightweight framework** | Specific choice is plan-level. |
+| [Evidence.dev](https://evidence.dev/) | SQL+Markdown static dashboards | **Skip** | Considered as an alternative UI layer. Rejected: we want full interactive filtering with custom analytics views, worth the bespoke React cost. |
+
+---
+
+## Strategic decisions
+
+1. **Build bespoke over adopting DevLake.** Chose a TS+SQLite local-first tool over DevLake despite DevLake's breadth. Reason: local-single-user portability with no Docker/MySQL/Grafana dependency is load-bearing to the workflow this tool serves; bespoke also lets us enforce anti-pattern defaults (no individual rankings) that DevLake doesn't. Counter-argument (DevLake solves 80% in 15 min) acknowledged and consciously rejected.
+
+2. **GitHub + Jira only for v1.** Chose narrow over broad. Reason: shipping a reliable two-source tool beats a flaky five-source tool. Explicit v2 extension points: GitLab, Bitbucket, PagerDuty, CircleCI, Slack. Architecture must accommodate additional sources without refactoring the metric layer.
+
+3. **Deploy signal via cascading fallbacks.** Chose configurable-per-repo over a single hard-coded convention. Cascade: (a) GitHub Deployments API if `deployment_status.state=success` events are present; (b) else merges to default branch; (c) else tagged releases matching a configurable regex. UI shows a badge indicating which source was used. Reason: deploy signal is the single most consequential choice for all DORA metrics; one-size-fits-all produces misleading numbers silently.
+
+4. **Polling-only sync, no webhooks in v1.** Chose simplicity over latency. Reason: local-single-user tool has no public HTTPS endpoint; ngrok/tunnel ceremony is user-hostile. 5–15 min incremental cadence is more than enough for analytics. Webhooks revisited if/when hosted deployment is in scope.
+
+5. **GitHub PAT (fine-grained) for v1, GitHub App as documented upgrade path.** Chose lowest-friction auth. Reason: single-user, few repos; 5000 req/hr PAT budget suffices. GitHub App gives 5k–15k req/hr headroom and scales cleaner to 20+ repos — document the migration but don't front-load the complexity.
+
+6. **Jira Basic Auth + API token.** Chose over OAuth 2.0 (3LO). Reason: single-user tool; no token-distribution use case; simpler setup. Token stored in OS keychain or chmod-600 config.
+
+7. **Defensible core metric set for v1.** DORA four keys; PR cycle time breakdown (coding/pickup/review/merge with P50/P85); flow efficiency + throughput + WIP (Little's Law triangle); review coverage + review depth; reopen rate + revert rate; outlier lists; flow distribution; hotspot map. Survey-based SPACE metrics and environment-labeled defect escape rate excluded as requiring inputs we don't have. Reason: ship a tight defensible set with documented definitions rather than a wide shallow set.
+
+8. **Team-level aggregation as a hard default; individual drill-down only for operational triage.** Chose to architecturally prevent individual performance rankings. Reason: the literature (*Accelerate*, SPACE) is emphatic about the dysfunction these produce; defaults shape culture. Outlier lists can be filtered by assignee for "who's blocked" triage, but those views are explicitly labeled operational and exclude any aggregate-performance interpretation.
+
+9. **Median + percentiles, never lone means.** All distributional metrics report P50, P85, P95 (and often P75). Reason: cycle time, PR size, review time, MTTR are all right-skewed; arithmetic means mislead. UI enforces this shape — there is no "show mean" mode for these metrics.
+
+10. **Raw JSON stored alongside normalized rows.** Chose fidelity over disk frugality. Reason: research consistently recommends this — lets us re-derive fields later without re-fetching (which costs rate limit); SQLite disk overhead of ~2–3× is negligible on a laptop.
+
+11. **Metric identifiers aligned to CHAOSS where possible.** Chose interoperability over bespoke naming. Reason: CHAOSS has already solved the naming debate for most of what we need.
+
+12. **Business-hours default for short-window metrics, wall-clock for long-window.** Short (PR pickup, review response time) uses business hours; long (issue lead time, sprint cycle time) uses wall clock. Configurable per team (timezone, working days, optional holidays). Reason: business-hours handling is what makes pickup-time metrics actually actionable; forcing it on multi-week lead times would understate reality.
+
+13. **Bots filtered from human metrics by default, with an opt-out.** PRs/commits authored by accounts with `[bot]` suffix or `user.type=Bot` are excluded from human aggregations but kept in a separate "automation activity" view. Reason: bot noise invalidates distributions.
+
+14. **Team definitions source: explicit YAML config, not inferred.** Teams are declared in a project-level config file (members by GitHub login + Jira accountId; optional GitHub Teams / Jira groups as membership helpers). Not inferred from CODEOWNERS or org structure. Reason: team membership is a social fact, not a code fact; inferring it is brittle and surfaces stale mappings silently.
+
+15. **GitHub ↔ Jira user identity linking: auto-match on normalized email, then manual curation.** Auto-match by lowercased email where both sides expose it; persist to a user-mapping table; UI provides a curation view. Unmatched users remain unmatched (privacy settings often hide Jira email). Reason: pragmatic; fully automatic is unreliable; fully manual is tedious.
+
+16. **Timeframe & re-sync semantics.** CLI accepts `--from` / `--to` / repo / project filters. Default `--from` on first run is 1 year back. Incremental by default; explicit flag forces full re-sync. Reason: operators should have explicit control over blast radius and cost.
+
+17. **Prerequisite validation before computation.** If a Jira board has no "waiting" states, flow efficiency is flagged uncomputable rather than shown as 100%. If a repo has no deployment signal of any kind, DORA DF/LT/CFR are flagged N/A. Reason: showing a confidently-wrong number is worse than showing a gap.
+
+---
+
+## Acceptance Criteria (outcome-level)
+
+1. Operator can install the tool, run an `init` flow that validates GitHub + Jira credentials, and sees an actionable error message if either fails.
+2. Operator runs `sync` with a timeframe, a set of repositories, and a set of Jira projects; the command streams progress, displays current rate-limit status, and completes without silently dropping data. On rate-limit, the tool pauses and resumes rather than failing.
+3. Re-running `sync` without flags only re-fetches data updated since the last watermark. `--full-resync` re-fetches everything from the timeframe beginning.
+4. On `sync` completion, a local SQLite file contains: repositories, pull requests, reviews, review comments, issue comments, commits, issues, timeline events, workflow runs, deployments, deployment statuses, check runs, Jira projects, Jira issues, Jira issue changelogs, Jira comments, Jira worklogs, Jira sprints, Jira boards, and user/team mappings. Each row has both normalized columns and a raw JSON payload.
+5. Operator runs `serve` and opens a local web URL; the UI loads with an overview showing DORA four keys for the default timeframe, with each metric's definition, deploy-signal source, and sample size visible.
+6. Operator can change the active timeframe, repository scope, Jira project scope, and team; all views update consistently against the new filter.
+7. The PR cycle time view shows a breakdown of coding / pickup / review / merge times with median and P85, explicitly excluding bot-authored PRs by default with a toggle to include them.
+8. The flow view shows throughput, WIP over time, and flow efficiency (when computable) for the selected scope. Where flow efficiency is not computable (e.g., workflow lacks waiting states), the UI shows a prerequisite-not-met warning instead of a number.
+9. The review health view shows review coverage and review depth signals paired — never either alone.
+10. The outlier view lists PRs and tickets exceeding cohort P95 on size, age, review count, or status-hop count, each linked to the full item history reconstructed from stored timeline/changelog data.
+11. The bottleneck view surfaces stale PRs (no activity > configurable N days), aging tickets (time-in-column > historical P85), and reviewer load (open review requests per engineer, labeled as operational triage only).
+12. The hotspot view ranks files by churn × complexity proxy for the scope and timeframe.
+13. There is no view in the UI that ranks engineers by any performance metric. Per-assignee filters exist only in operational outlier / reviewer-load views and carry an explicit "operational triage, not performance data" label.
+14. Every metric displayed in the UI is accompanied by (a) its definition, (b) its denominator sample size N, (c) a proxy-source badge if computed from a proxy, and (d) a CHAOSS identifier where one exists.
+15. Distributional metrics (cycle time, PR size, review time, MTTR) report median and percentiles; no UI mode shows a lone arithmetic mean for these.
+16. On a clean machine with valid credentials, a full sync of 10 GitHub repositories and 5 Jira projects over 1 year of history completes in under 30 minutes. A no-op incremental re-sync completes in under 2 minutes.
+17. When the tool encounters GitHub or Jira rate limits, it respects `Retry-After` and surfaces the wait in the CLI progress; it never bypasses limits.
+18. The tool refuses to start `serve` if the SQLite database is empty or missing, and directs the operator to run `sync` first.
+
+---
+
+## Documentation Impact (high-level)
+
+- `README.md` — project overview, install/quickstart, auth-token setup flow, sync/serve commands, supported metric list, anti-pattern stance.
+- `CHANGELOG.md` — ongoing release notes.
+- `docs/metrics.md` — canonical metric definitions (CHAOSS IDs, formulas, proxy disclosures, prerequisites). Linked from every metric in the UI.
+- `docs/architecture.md` — high-level architecture diagram (ingest → SQLite → server → UI), schema overview, extension points for future sources.
+- `docs/configuration.md` — project config file schema (teams, timezone, working hours, deploy-signal overrides, bot filters, holiday calendars).
+- `docs/api-auth.md` — GitHub PAT setup (with upgrade path to GitHub App), Jira API token setup, credential storage.
+- `docs/sync.md` — sync semantics, watermarks, incremental vs full, rate-limit behavior, failure modes and recovery.
+- `docs/anti-patterns.md` — explicit statement of what this tool will not do (individual rankings, lone means, proxies-without-disclosure) and why, with references to the literature.
+- `LICENSE` — permissive OSS license.
+
+---
+
+## Out of Scope
+
+- GitLab, Bitbucket, Azure DevOps, or any non-GitHub source control.
+- PagerDuty, Opsgenie, Statuspage, or any incident-management integration. (CFR/MTTR in v1 derive from GitHub signals only — revert PRs, rollback deploys.)
+- Slack, MS Teams, or any collaboration-platform data.
+- CircleCI, Jenkins, Buck, Bazel, or any CI system beyond GitHub Actions (which is covered via GitHub API workflow runs).
+- Non-Cloud Jira (Server, Data Center) — Cloud only.
+- Real-time / streaming dashboards.
+- Multi-tenant hosted deployments.
+- User-facing authentication / authorization on the web UI — assumes single-user local access.
+- Writing back to GitHub or Jira. The tool is strictly read-only against both APIs.
+- Survey / sentiment / satisfaction metrics (SPACE "S" dimension) — no data source for this in v1.
+- Defect escape rate requiring environment-labeled bug tickets — labeling is rarely reliable enough; out until we have a path to trustworthy input.
+- Individual-engineer performance scoring, ranking, or comparison of any form.
+- Cost / spend analytics (cloud bill, engineering cost per feature).
+- Roadmap planning, capacity planning, or forecasting.
+- Code-quality static analysis integration (SonarQube, CodeClimate). Hotspots use churn + a proxy complexity signal only.
+- Cross-repo monorepo-aware analysis beyond what GitHub's data naturally exposes.

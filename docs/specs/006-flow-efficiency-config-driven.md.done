@@ -1,0 +1,149 @@
+---
+id: 006
+slug: flow-efficiency-config-driven
+level: spec
+title: Flow Efficiency — from `null` placeholder to a computed, config-driven metric with waiting-time breakdown
+created: 2026-04-21
+status: done
+---
+
+# 006: Flow Efficiency — from `null` placeholder to a computed, config-driven metric with waiting-time breakdown
+
+## Problem & Motivation
+
+`dev-metrics` exposes `flow_efficiency` as a first-class metric through its CLI, query envelope, and web dashboard, but the number it returns today is `null` with a reason string — *"computed approximation requires per-status-category mapping; reported as null in v1"*. Every downstream surface (the baseline-report template, the dashboard card, the team-report skill) renders the gap as a caveat. The surrogate most operators fall back to is the P85 PR-cycle stacked bar, which says "the worst-15% PR spends 97% of its life waiting" — defensible, but coarse. It collapses every kind of waiting into one bucket.
+
+That coarseness matters most when the conversation gets interesting. The Acme baseline report produced from this tool (`docs/baseline_report.html` §3–§6) is about to land in front of a CTO, and the team interview conducted alongside it names **three distinct causes** of waiting — part-time code reviewers, part-time QA, and external-blocker status driven by 3rd-party integrations (Apple/Google stores, QuickBooks). These causes require different interventions and different conversations: staffing with the client for (1) and (2), business-side unblocking for (3). Today's metric can't tell them apart. A single `flow_efficiency = 0.23` reading would be useful but not sufficient; the operator still has to squint at the PR-cycle proxy and the team interview to decide what to act on. Shipping a computed scalar without the *where* is half a feature.
+
+The goal of this spec is to promote `flow_efficiency` from a `null`-returning placeholder to a fully computed, config-driven metric that **quantifies active vs waiting time per resolved Jira issue** and **breaks the waiting time down by cause** — code review, QA, release/deploy gates, and external blockers. The classification vocabulary is already typed in the existing config schema (`ColumnRoleSchema`: `active-work | gate | backlog | terminal`); this spec extends that by one optional field on gate entries and wires it through to a real computation. Zero project-specific knowledge lives in the repo — the feature works for any Jira workflow through per-repo configuration, so the same binary serves Acme today and the next client that onboards tomorrow.
+
+---
+
+## Goals
+
+1. `dev-metrics get flow_efficiency` returns a computed scalar ratio (not `null`) for any window where at least one issue resolved and the DB has status-change history.
+2. The output carries, alongside the scalar, a **breakdown of waiting time by cause** using a fixed vocabulary: code review, QA, release/deploy wait, external blocker, and "other".
+3. Users can **author their own status → role/cause classification** in their gitignored local config, reusing the already-typed `flow.columnRoles` shape.
+4. The shipping code, shipping example config, and shipping tests contain **zero project-specific status names**. The same build serves every Jira workflow our tool can ever be pointed at.
+5. When no local classification has been authored, the metric degrades gracefully to a crude-but-non-null answer derived from Jira's built-in `statusCategory`, and its `reason` string tells the operator to configure.
+6. When the operator's classification omits a status that has real dwell time in the data, the metric **surfaces the name of the unmapped status in the result** rather than silently defaulting it. Honesty over helpfulness.
+7. A secondary "internal-only" ratio is exposed alongside the headline ratio — the same computation with `external-blocker` time removed from both numerator and denominator — so teams can distinguish "we're slow" from "we're blocked" without re-querying.
+8. The feature is purely additive at the output envelope level — every existing field of `flowEfficiency` keeps its current name, type, and semantics. No consumer of the query envelope breaks.
+
+---
+
+## Non-goals
+
+- **Not a per-issue drill-through.** A future command (outside this spec) can render "show me the time-in-each-status for issue ACME-1234". This spec delivers only the window-level scalar + breakdown.
+- **Not business-hours aware in v1.** The existing `--business-hours` flag on other duration metrics does not yet apply here. A future spec can wire it through consistently.
+- **Not a UI deliverable.** The web dashboard may adopt the new fields opportunistically, but this spec ships only the CLI / query-envelope surface. Dashboard rendering is a downstream concern.
+- **Not a sprint-level metric.** Sprint-scoped flow efficiency is meaningful only with a stable enough sprint cadence to justify n > 1 sprints; that's a separate analysis.
+- **Not auto-discovery of statuses.** If the operator's config doesn't classify a status, the metric will name that status in the output — it will not invent a classification.
+- **Not a per-team or per-repo split.** Jira issues aren't naturally per-repo; the metric reports at the project / window level. Team-scoped slicing is a separate concern once the linking layer from spec 005 has more coverage.
+- **Not a migration of existing tooling.** No external OSS library is adopted; the computation is built in-house. See Open Source Decisions.
+
+---
+
+## Constraints
+
+- **Project-agnostic shipping code.** The committed repo — source files, shipping example config, shipping tests — contains no status name from any specific customer workflow. All customer-specific classification lives in the gitignored local config.
+- **Additive output shape.** The existing three fields of the `flowEfficiency` payload (the scalar, a boolean for prereq satisfaction, and an optional reason string) keep their current names and semantics. New fields are added alongside; none are renamed or removed.
+- **Fixed gate-cause vocabulary.** The breakdown categories are a fixed enum: `code-review`, `qa`, `deploy`, `external-blocker`, and `other`. Teams classify their statuses into these five buckets. Any category not in this set belongs in a future vocabulary extension (a deliberate code change, not a config one), because the downstream renderers have to know how to display each category.
+- **Backlog time is excluded from the ratio.** Dwell in pre-"active" statuses (To-Do, backlog equivalents) is not counted in numerator or denominator. Flow efficiency in this project means **delivery-flow efficiency**, not triage-flow efficiency.
+- **Terminal time is excluded from the ratio.** Dwell after reaching a terminal state (Done, Archive, Cancelled, Rejected) is not counted. The metric measures the in-flight portion of the item's life.
+- **Graceful no-config behaviour.** An operator who has not authored `flow.columnRoles` still gets a non-null scalar derived from Jira's coarse `statusCategory`, with a prominent `reason` hint that a local classification will yield meaningful cause breakdowns. The current behaviour of returning only `null` is replaced.
+- **Unclassified-status visibility.** When classification rules don't match a status that has non-zero dwell in the window's data, the metric surfaces that status name in its output and annotates its `reason` accordingly. The operator can see, at the CLI, which statuses are leaking time they haven't classified.
+- **External-blocker separability.** The headline ratio includes external-blocker time in the denominator (real calendar time was lost, after all). A companion ratio that excludes external-blocker time from both sides is emitted in parallel so operators can compare the two figures side by side.
+- **Re-run determinism.** Running the metric twice against the same DB with the same config yields the same numbers. No sampling, no wall-clock dependence inside the window.
+- **No silent data loss.** A status-change row that is malformed or unparseable is flagged, not silently skipped. Every second of calendar time in the window is either classified, explicitly excluded (backlog/terminal), or counted as unclassified — never dropped unaccounted.
+- **Anti-pattern stance preserved.** Nothing in this metric enables per-engineer ranking, leaderboards, or any surface that attributes waiting time to an individual. Waiting time is a property of the work item and the workflow, not a person.
+
+---
+
+## User stories / Requirements
+
+1. **As an engineering lead** running a 30-day health check, I can run one CLI command and get a single flow-efficiency ratio plus a breakdown of where the waiting went — so I can walk into a leadership conversation with "40% of our waiting is code review; 25% is QA; 20% is external blockers" instead of "97% waiting, no idea why".
+2. **As a consultant onboarding a new client**, I can drop `dev-metrics` onto their repo, author a local classification file, and get their meaningful flow efficiency the same day — without PR'ing the client's status names into the upstream tool.
+3. **As an operator in a hurry**, I can run the metric *before* I've configured anything and still get a ballpark answer, along with a clear hint that authoring a local classification will make the breakdown useful.
+4. **As a reviewer of a generated report**, I want to see in the output when a status has leaking dwell-time that nobody classified — because the gap is what tells me the metric isn't yet trustworthy.
+5. **As a team defending an external-blocker tail**, I want a companion figure that strips external-blocker time from both sides of the ratio, so I can show "when we're actually in control, our flow is N" alongside "our real end-to-end flow is M".
+6. **As a maintainer of the tool**, I want the computation to be built in-house on data we already sync, with no new upstream dependency and no duplicate Jira-sync layer owned by an external library.
+7. **As a test writer**, I want the classification logic and the status-history walker to be independently testable — the walker is a pure function over a sequence of transitions; the classifier is a pure function over (status, config) — so the metric's correctness can be argued in isolation.
+8. **As a reader of `docs/metrics.md`**, I want the definition, formula, prereqs, fallback behaviour, and the five gate-cause categories documented in one place I can point people at.
+
+---
+
+## Research Notes
+
+- **Flow efficiency is a well-established Lean / Kanban metric**, defined as *active time divided by total lead time*. Industry benchmark: teams not paying attention sit around 15%; *"good"* is >40%. ([Kanban University](https://kanban.university/flow-efficiency-a-great-metric-you-probably-arent-using/), [Businessmap — Art of Lean](https://businessmap.io/kanban-resources/kanban-analytics/flow-efficiency), [Nave](https://getnave.com/blog/flow-efficiency/))
+- **Convention: code review and QA are waiting from the work-item's perspective**, even though the reviewer/tester is actively working. The metric measures the *item's* flow, not the reviewer's work. This is why a dedicated "active vs gate" vocabulary is needed rather than "who is doing something".
+- **Jira Service Management has a first-class "pause SLA" concept** for time a ticket spends blocked on a customer. This spec mirrors that concept by exposing external-blocker time both inside the headline ratio and excluded from a companion ratio — operators can choose which one to cite. ([Atlassian community](https://community.atlassian.com/forums/Jira-Service-Management/How-do-I-stop-the-Time-to-Resolution-clock-when-the-ticket-is-on/qaq-p/2855985))
+- **Reopened tickets and multiple entries into the same status are the normal case**, not an edge. A status-history walker that computes dwell per transition interval handles this naturally — each entry into a status becomes an independent segment.
+- **Time-in-status reporting is consistently called out as a Jira weakness**: Atlassian's built-in tooling offers a coarse "days in column" dot display only, and operators routinely reach for paid marketplace apps to get real reports. ([Atlassian community article](https://community.atlassian.com/forums/App-Central-articles/Time-in-Status-in-Jira-What-is-it-and-how-to-track/ba-p/2275979)) This gap is what we're filling.
+
+---
+
+## Open Source Decisions
+
+| Tool | Solves | Decision | Reason |
+|------|--------|----------|--------|
+| [JiraMetrics (Ruby)](https://jirametrics.org/) | Broad Jira flow-metric reports | **Skip** | Standalone Ruby CLI, no flow-efficiency output, would duplicate our sync layer, not embeddable in Node. |
+| [DeloitteDigitalUK/jira-agile-metrics (Python)](https://github.com/DeloitteDigitalUK/jira-agile-metrics) | CFD, cycle time, throughput, burn-ups | **Skip** | Python CLI, no flow-efficiency output, would duplicate sync, not embeddable. |
+| [Jira Flow Metrics (agileplanning.io)](https://metrics.agileplanning.io/) | Reporting | **Skip** | Marketing-first site; no clear library surface; unclear license; nothing we'd embed. |
+| [Flow Time Report (Atlassian Marketplace)](https://marketplace.atlassian.com/apps/1237782/flow-time-report-time-in-status-for-jira-issues) | Time-in-status in Jira UI | **Skip** | Paid SaaS plugin for Jira, runs in the Jira tenant — not usable as a library in our CLI tool. |
+
+**Conclusion: build in-house.** The algorithm is a textbook walk over Jira's changelog; we already sync that changelog for spec 003 (CFD) and spec 005 (link stitching). Adopting any of the above would mean running a second, duplicate Jira sync in a different language, for no net reduction in code we maintain.
+
+---
+
+## Strategic decisions
+
+Distilled from the interview with the operator (Phase 4) on 2026-04-21.
+
+1. **Fixed `gateKind` enum over free-text** — the five categories (`code-review`, `qa`, `deploy`, `external-blocker`, `other`) are a closed vocabulary so every downstream renderer (CLI formatter, baseline report, web dashboard card) can deterministically display each bucket. Teams that want a new category make a deliberate code change, not an ad-hoc config one. `other` is the escape hatch for rare cases.
+2. **External-blocker time included in the headline ratio, with a companion "internal-only" ratio alongside** — the headline tells the honest end-to-end story; the companion isolates controllable delay. Both are emitted; the operator picks which to cite. Excluding external-blocker time from the headline by default would understate reality; excluding it from the output entirely would rob teams of their legitimate context.
+3. **Graceful fallback to Jira's `statusCategory` when no local classification exists** — over returning `null`. A crude-but-non-null scalar plus a `reason` hint to configure is strictly more useful than the current behaviour. No existing consumer breaks because the scalar field stays the same type; what changes is that it's more often non-null.
+4. **Unclassified statuses are surfaced in the output, never defaulted** — if a status has real dwell time and the operator's classification doesn't cover it, the metric lists the status name and annotates the reason. This converts a silent bug (wrong ratio because of missed classification) into a visible, actionable signal.
+5. **Backlog time excluded from both sides of the ratio; terminal time excluded** — matches the Kanban-school definition of flow efficiency as a *delivery-flow* metric, not a *triage-flow* metric. Backlog-time triage is a separate concern that belongs to backlog-health metrics.
+6. **Scalar + breakdown only; no per-issue drill-through in this spec** — per-issue analysis belongs to a separate command and a separate spec, so the feature ships in a sized-right scope.
+7. **Business-hours adjustment deferred** — explicit non-goal. The existing `--business-hours` flag applies to PR-cycle and DORA metrics; wiring it through flow efficiency requires threading it through the status-history walker, which is orthogonal to this spec's core change.
+
+---
+
+## Acceptance Criteria (outcome-level)
+
+1. `dev-metrics get flow_efficiency` returns a non-`null` scalar ratio for any window where at least one issue resolved and the DB contains at least one status-change event.
+2. The same command returns a breakdown keyed by the five gate causes (`code-review`, `qa`, `deploy`, `external-blocker`, `other`) with per-cause seconds and per-cause share of total gate time. Categories that have zero dwell in the window are still listed with zero so downstream renderers can draw stable charts.
+3. The same command returns a companion "internal-only" ratio — the headline computation with external-blocker time removed from both numerator and denominator.
+4. A project that has not authored any `flow.columnRoles` entries receives a non-`null` scalar via the Jira-`statusCategory` fallback and a `reason` string naming the fallback and suggesting local configuration.
+5. A project whose classification omits a status that has real dwell time in the window receives, in the output, the list of those unclassified status names and a `reason` string prompting the operator to classify them.
+6. Re-running the metric against the same DB with the same config produces byte-identical output (after whitespace / ordering normalisation).
+7. The existing fields of the `flowEfficiency` payload (scalar, prereq-ok boolean, reason string) keep their current names, types, and semantics. Callers that only read those fields do not change behaviour.
+8. The shipping example config demonstrates the five gate causes using regex patterns that work across common Jira workflow conventions and does not hardcode status names drawn from any specific customer's workflow.
+9. The `flow_efficiency` entry in `docs/metrics.md` documents the definition, formula, the five gate causes, fallback behaviour when unconfigured, and the treatment of unclassified statuses.
+10. The spec-001-era CFD computation, which already walks the same Jira changelog, produces the same output as before this spec — no regression against the existing snapshot.
+
+---
+
+## Documentation Impact (high-level)
+
+- **`docs/metrics.md`** — revise the `flow_efficiency` entry: mention the new breakdown, the five gate causes, the fallback rule, the internal-only companion, and the unclassified-status surface.
+- **`docs/configuration.md`** — extend the `flow` / `columnRoles` section to describe the new optional gate-cause field, explain the five categories, and document the no-config fallback.
+- **`docs/anti-patterns.md`** — add a note that flow efficiency is a workflow-level metric and never a per-engineer one.
+- **`docs/architecture.md`** — update the metrics-layer diagram to reflect that the status-history walker is a shared primitive (used by both flow efficiency and CFD).
+- **`dev-metrics.config.example.yaml`** — extend the `flow.columnRoles` example to demonstrate each of the five gate causes using generic regex patterns. No customer status names.
+- **`README.md`** — one-line mention under the metrics list that flow efficiency is now computed, with a pointer to the relevant docs.
+- **`CHANGELOG.md`** — entry under an upcoming release describing the promotion of `flow_efficiency` from `null`-placeholder to computed metric, listing the new fields and the new config surface.
+
+---
+
+## Out of Scope
+
+- Per-issue drill-through (`show me time-in-status for ACME-1234`) — belongs to a later spec.
+- Business-hours adjustment applied to flow efficiency — a later spec can unify this across duration metrics.
+- Web dashboard rendering of the new breakdown — dashboard cards can adopt the new fields opportunistically; this spec ships only the CLI / query-envelope surface.
+- Sprint-scoped or team-scoped flow efficiency — both belong in follow-up work once the window-scoped scalar is stable.
+- Auto-discovery or auto-suggestion of status → role mappings — deliberately rejected as dishonest; unclassified statuses are surfaced instead.
+- Adopting any upstream library (JiraMetrics, jira-agile-metrics, etc.) — rejected in Open Source Decisions.
+- Multi-tracker support (Linear, Shortcut, GitHub Issues) — the extractor is Jira-only, consistent with the rest of the tool.
+- Any per-engineer view of waiting time — explicitly out of scope and reinforced in `anti-patterns.md`.

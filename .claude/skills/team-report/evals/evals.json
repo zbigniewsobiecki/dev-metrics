@@ -1,0 +1,23 @@
+{
+  "skill_name": "team-report",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "I've got a 1:1 with my VP of Engineering tomorrow afternoon and she's asked for a performance picture of the platform team over the last month. Can you put together a solid report — the kind I can actually share, not a raw metrics dump? Focus on what's working and what's broken, and where you'd put the team's attention next.",
+      "expected_output": "A 5-8 page Markdown report at /tmp/dev-metrics-report-platform-<iso>.md with: TL;DR, prioritised key bottlenecks with specific numbers + why-it-matters + what-to-try, DORA quartet table, Flow & delivery section, PR cycle breakdown (P50/P85/P95 per stage), review coverage paired with depth, quality, risk surface, SPACE-tagged findings. Empty-scope graceful handling: the platform team has no configured members so most metrics will be n=0; the report should surface that honestly rather than fake numbers.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "how is the platform team doing over the last 7 days?",
+      "expected_output": "Same Markdown report shape but with --from 7d. Terse prompt should still trigger the skill because it's asking for team performance synthesis. Sample size will be even smaller than eval 1, so the n-badge honesty language should be prominent.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "Sprint retrospective prep for platform — where are we bottlenecked? Specifically interested in whether CI reliability is eating our delivery velocity.",
+      "expected_output": "Report with the same template BUT the bottleneck synthesis section should specifically address the CI-reliability ↔ delivery cascade pattern from references/metric-interpretation.md. Should cross-reference CI pass rate, PR pickup P85, and sprint say-do to answer the user's specific question, not just emit generic findings. If the data doesn't support the user's hypothesis, say so clearly.",
+      "files": []
+    }
+  ]
+}

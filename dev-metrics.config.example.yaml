@@ -1,0 +1,130 @@
+# dev-metrics configuration
+# Copy to `dev-metrics.config.yaml` and edit. Environment variables are
+# expanded with the ${VAR} syntax anywhere a string is allowed.
+#
+# Credentials are NOT stored here. Run `dev-metrics init` to store them in
+# the OS keychain.
+
+github:
+  repos:
+    - owner/repo1
+    - owner/repo2
+
+jira:
+  baseUrl: https://your-domain.atlassian.net
+  projects:
+    - ABC
+    - XYZ
+  # Spec 005/3 — opt-in Atlassian dev-status corroborator. When true, after
+  # the standard Jira sync, query /rest/dev-status/latest for each issue in
+  # the window and write `source=dev_status_api` link rows when the
+  # returned branch/PR data matches locally-synced commits / PRs. Cost:
+  # ~2 API calls per synced issue. Silent on empty/404 tenants. Default:
+  # false (fully local link extraction suffices for most teams).
+  devStatusLinking: false
+
+teams:
+  - name: platform
+    timezone: Europe/Warsaw
+    workingDays: [1, 2, 3, 4, 5] # 0=Sun, 6=Sat
+    workingHours: [9, 17]
+    holidays:
+      - 2026-01-01
+      - 2026-12-25
+    members:
+      - githubLogin: alice
+        jiraAccountId: 5b10ac8d82e05b22cc7d4ef5
+        email: alice@example.com
+      - githubLogin: bob
+        email: bob@example.com
+    githubTeams:
+      - owner/platform-team
+    jiraGroups:
+      - platform-engineers
+
+# Deploy-signal resolution per repo. Cascading fallbacks are used if the
+# chosen strategy has no data — see docs/metrics.md.
+deploy:
+  - repo: owner/repo1
+    strategy: deployments-api
+  - repo: owner/repo2
+    strategy: release-tags
+    releaseTagPattern: "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+
+filters:
+  excludeBots: true
+  botPatterns:
+    - "^dependabot(\\[bot\\])?$"
+    - "^renovate(\\[bot\\])?$"
+    - "^github-actions(\\[bot\\])?$"
+
+# Flow-metric semantics — teaches flow_efficiency (and the Stage-Time chart)
+# which Jira statuses represent active work, which are handoff queues (gates),
+# which are backlog / terminal absorbing states. Without this, roles are
+# inferred from Jira's coarse statusCategory (new/indeterminate/done) which
+# can't distinguish "CR passed awaiting deploy" (gate) from "In Progress"
+# (active-work) — both look the same to Jira.
+#
+# Rules are first-match-wins. Unmatched statuses fall back to the
+# statusCategory heuristic (done→terminal, new→backlog, indeterminate→
+# active-work, null→unknown). Unknown dwell is SURFACED, not silently
+# defaulted — the metric output lists any missed status names so you can
+# tune the rules.
+#
+# On `gate` entries, an optional `gateKind` categorises the cause:
+#   code-review      — waiting for a human code reviewer
+#   qa               — waiting for QA to pick up or finish testing
+#   deploy           — waiting on a release window or deploy automation
+#   external-blocker — waiting on a 3rd party (store review, client sign-off,
+#                      vendor API access, legal, etc.)
+#   other            — generic gate that doesn't fit the four causes above
+# Downstream reports draw a deterministic per-cause breakdown off these
+# values. `external-blocker` time is also reported stripped out via a
+# companion `valueExcludingExternalBlocker` ratio.
+#
+# The regex patterns below use `(?i)` inline case-insensitive flag. The
+# patterns reference generic, project-agnostic status names — common Jira
+# workflow conventions — because the shipped repo contains no customer
+# workflow specifics. Override or extend in your own (gitignored)
+# dev-metrics.config.yaml.
+flow:
+  columnRoles:
+    # Code review gates — anything mentioning "review" or abbreviated "CR".
+    - match: { namePattern: "(?i)(code review|in review|cr$)" }
+      role: gate
+      gateKind: code-review
+      rationale: "Waiting for a human code reviewer"
+
+    # QA gates — most teams name them with QA / test / verification.
+    - match: { namePattern: "(?i)(qa|testing|verification)" }
+      role: gate
+      gateKind: qa
+      rationale: "Waiting for QA to pick up or finish testing"
+
+    # Release / deploy window — ticket is done but not yet shipped.
+    - match: { namePattern: "(?i)(ready to release|awaiting deploy|accepted)" }
+      role: gate
+      gateKind: deploy
+      rationale: "Waiting on a release window / deploy automation"
+
+    # External blockers.
+    - match: { namePattern: "(?i)(on.?hold|blocked|waiting on (client|vendor|partner))" }
+      role: gate
+      gateKind: external-blocker
+      rationale: "Waiting on a 3rd party — store access, business decision, partner API"
+
+    # Generic handoff queues not covered above ("Ready for X", "X passed",
+    # "Awaiting Y" without a more specific match higher up). Default kind
+    # is `other` — an escape hatch for gates whose cause doesn't fit the
+    # taxonomy.
+    - match: { namePattern: "(?i)(passed|awaiting|ready for)" }
+      role: gate
+      rationale: "Handoff queue — ticket is waiting for a next actor / system"
+
+    # Common terminal states beyond the default 'Done' column.
+    - match: { namePattern: "(?i)^(archived|cancelled|closed|rejected)$" }
+      role: terminal
+
+    # Board-scoped override — sharper than global regex when needed.
+    # - match: { board: "Platform", name: "Icebox" }
+    #   role: backlog

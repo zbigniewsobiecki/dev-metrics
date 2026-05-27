@@ -1,0 +1,360 @@
+---
+id: 001
+slug: sdlc-metrics-platform
+plan: 1
+plan_slug: foundation
+level: plan
+parent_spec: docs/specs/001-sdlc-metrics-platform.md
+depends_on: []
+status: done
+---
+
+# 001/1: Foundation — project scaffolding, test infra, SQLite schema, CLI shell
+
+> Part 1 of 5 in the 001-sdlc-metrics-platform plan. See [parent spec](../../specs/001-sdlc-metrics-platform.md).
+
+## Summary
+
+Greenfield project bootstrap. Establishes TypeScript toolchain, test runner (Vitest), linter/formatter (Biome), CI pipeline, SQLite schema (drizzle), credential storage via OS keychain, YAML config loader with Zod validation, and a Commander-based CLI shell with `init`, `sync`, and `serve` subcommands stubbed.
+
+This plan ships **dormant infrastructure**: the SQLite schema for all of GitHub + Jira tables exists but is empty; the CLI commands exist but do no real API work yet. The value is unlocking plans 2–5 and making the project buildable, testable, lintable, and reviewable.
+
+**Components delivered:**
+- `package.json`, `tsconfig.json`, `biome.json`, `vitest.config.ts`
+- `.github/workflows/ci.yml` — runs typecheck + lint + test on every push
+- `LICENSE` (MIT)
+- `README.md` (scaffold), `CHANGELOG.md` (first entry)
+- `docs/architecture.md` (scaffold), `docs/configuration.md` (scaffold)
+- `src/cli/index.ts`, `src/cli/init.ts`, `src/cli/sync.ts`, `src/cli/serve.ts` (stubs)
+- `src/config/schema.ts`, `src/config/load.ts` (YAML + Zod)
+- `src/credentials/keyring.ts` (OS keychain wrapper)
+- `src/db/client.ts`, `src/db/schema.ts` (drizzle schema — all tables), `src/db/migrate.ts`
+- `src/util/logger.ts`, `src/util/progress.ts`, `src/util/dates.ts`
+
+**Deferred to later plans in this spec:**
+- GitHub API client + credential validation + ingestion (plan 2)
+- Jira API client + credential validation + ingestion (plan 3)
+- Metric computations, web server, `serve` command body (plan 4)
+- React dashboard (plan 5)
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC #1 (init flow validates credentials) — **partial** (this plan provides the `init` shell, config file writing, and keychain storage; plans 2 and 3 add the per-source validation steps)
+- Spec AC #4 (SQLite contains all tables with normalized + raw JSON) — **partial** (this plan provides the empty schema; plans 2 and 3 populate it)
+
+All other spec ACs are untouched here.
+
+---
+
+## Depends On
+
+None — this is the first plan.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Package setup
+
+**No test required** — config files. But every subsequent task has tests.
+
+Create:
+- `package.json` with dependencies pinned to current stable versions:
+  - Runtime: `better-sqlite3`, `drizzle-orm`, `commander`, `yaml`, `zod`, `@napi-rs/keyring`, `date-fns`, `date-fns-tz`
+  - Dev: `typescript`, `vitest`, `@biomejs/biome`, `drizzle-kit`, `@types/better-sqlite3`, `@types/node`, `tsx`
+- `tsconfig.json`: strict mode, `target: ES2022`, `module: NodeNext`, `moduleResolution: NodeNext`, `esModuleInterop: true`, `resolveJsonModule: true`, `outDir: dist`, `rootDir: .`, `skipLibCheck: true` — include `src/**/*`, exclude `web/**/*`.
+- `biome.json`: format + lint on `src/**/*.ts`. Sensible defaults + import sorting.
+- `vitest.config.ts`: node environment, include `src/**/*.test.ts` and `tests/**/*.test.ts`.
+- `.gitignore`: `node_modules`, `dist`, `*.db`, `*.db-journal`, `dev-metrics.config.yaml` (per-developer — not checked in; ship `dev-metrics.config.example.yaml` instead).
+- `.github/workflows/ci.yml`: matrix on Node 22, runs `pnpm install`, `pnpm typecheck`, `pnpm lint`, `pnpm test`.
+- Package scripts: `build`, `typecheck`, `lint`, `format`, `test`, `test:watch`, `db:generate`, `db:migrate`, `dev-metrics` (runs `tsx src/cli/index.ts`).
+
+### 2. First green test — sanity
+
+**Tests first** (`tests/sanity.test.ts`):
+- `it('runs a test'): expect(1 + 1).toBe(2)` — single smoke test, confirms Vitest wired up.
+
+Run `pnpm test` locally and in CI — must pass.
+
+### 3. Logger utility
+
+**Tests first** (`src/util/logger.test.ts`):
+- `creates a logger at level info by default`
+- `respects DEV_METRICS_LOG_LEVEL env var (trace|debug|info|warn|error)`
+- `emits JSON lines in production mode; pretty lines in TTY`
+- `child() returns a logger with additional context fields merged`
+
+**Implementation** (`src/util/logger.ts`):
+- Use `pino` with `pino-pretty` when `process.stdout.isTTY`.
+- Export `logger` singleton + `createChildLogger(bindings: Record<string, unknown>)`.
+- Log levels from `process.env.DEV_METRICS_LOG_LEVEL`.
+
+### 4. Progress reporter
+
+**Tests first** (`src/util/progress.test.ts`):
+- `reports start, tick, end events via callback`
+- `supports multiple concurrent named trackers`
+- `ticking beyond total is allowed and logged at debug`
+- `formatRateLimit() produces a human-readable string from {remaining, limit, resetAt}`
+
+**Implementation** (`src/util/progress.ts`):
+- `interface ProgressSink { start(id: string, total: number, label: string): void; tick(id: string, n?: number): void; end(id: string): void; note(id: string, msg: string): void; }`
+- Default terminal implementation using `cli-progress` or a minimal hand-rolled bar.
+- Test implementation is an in-memory recording sink used across later plans.
+- Export `formatRateLimit({remaining, limit, resetAt}): string`.
+
+### 5. Date helpers (timezone + business hours scaffolding)
+
+**Tests first** (`src/util/dates.test.ts`):
+- `parseUtc('2026-04-17T09:30:00.000+0200') === 2026-04-17T07:30:00Z`
+- `formatIso(date): always returns UTC ISO8601 with 'Z' suffix`
+- `toBusinessHours(start, end, {tz, workingDays: [1-5], workingHours: [9,17]}) excludes weekends`
+- `toBusinessHours handles DST boundary (spring forward) without off-by-one hour`
+- `toBusinessHours with null business-hours config returns wall-clock delta`
+
+**Implementation** (`src/util/dates.ts`):
+- `parseUtc(s: string): Date` — strict ISO-8601 with offset, always normalizes to UTC.
+- `formatIso(d: Date): string` — UTC ISO with Z.
+- `BusinessHoursConfig = { tz: string; workingDays: number[]; workingHours: [number, number]; holidays?: string[] }` (holidays as `YYYY-MM-DD`).
+- `businessHoursBetween(start: Date, end: Date, cfg: BusinessHoursConfig | null): number` — returns seconds of business-hours overlap. Full implementation deferred to plan 4; plan 1 ships the null-config path (wall-clock) plus the type + test stubs, with `cfg != null` throwing `NotImplementedError` and a `.skip`'d test marking the behavior.
+
+### 6. YAML config loader
+
+**Tests first** (`src/config/load.test.ts`):
+- `loads a minimal valid config and returns typed object`
+- `rejects a config missing required fields with a readable Zod error`
+- `rejects unknown top-level keys (strict)`
+- `expands environment variables of the form ${VAR} inside string leaves`
+- `defaults timezone to Etc/UTC when team.timezone omitted`
+
+**Implementation** (`src/config/schema.ts`):
+- Export Zod schemas:
+  - `ConfigSchema`: `{ github?: GitHubConfig; jira?: JiraConfig; teams: TeamConfig[]; deploy: DeploySignalConfig; filters?: FilterConfig }`
+  - `TeamConfig`: `{ name: string; timezone?: string; workingDays?: number[]; workingHours?: [number, number]; holidays?: string[]; members: { githubLogin?: string; jiraAccountId?: string; email?: string }[]; githubTeams?: string[]; jiraGroups?: string[] }`
+  - `GitHubConfig`: `{ repos: string[] }` (repo list as `owner/repo`)
+  - `JiraConfig`: `{ baseUrl: string; projects: string[] }`
+  - `DeploySignalConfig`: per-repo `{ strategy: 'deployments-api' | 'default-branch-merges' | 'release-tags'; releaseTagPattern?: string }[]`
+  - `FilterConfig`: `{ excludeBots: boolean; botPatterns?: string[] }`
+- Export derived TS types.
+
+**Implementation** (`src/config/load.ts`):
+- `loadConfig(path: string): Promise<Config>` — reads YAML, expands `${VAR}` against `process.env`, parses via Zod `.strict()`.
+- `writeExampleConfig(path: string): Promise<void>` — emits `dev-metrics.config.example.yaml` with commented-out sections.
+
+### 7. Credential storage (OS keychain)
+
+**Tests first** (`src/credentials/keyring.test.ts`):
+- `storeCredential + retrieveCredential round-trips a secret`
+- `retrieveCredential returns null when not set`
+- `deleteCredential removes a stored secret`
+- `service name is scoped to 'dev-metrics' + account key`
+- **Test environment:** mock `@napi-rs/keyring` in unit tests; add a `tests/integration/keyring.integration.test.ts` guarded by `SKIP_KEYCHAIN=1` that exercises real OS keychain.
+
+**Implementation** (`src/credentials/keyring.ts`):
+- Wrap `@napi-rs/keyring` with named-account abstraction:
+  - `storeCredential(account: 'github' | 'jira', key: string, value: string): Promise<void>`
+  - `retrieveCredential(account, key): Promise<string | null>`
+  - `deleteCredential(account, key): Promise<void>`
+- On platforms without keychain support, fall back to a chmod-600 file at `~/.config/dev-metrics/credentials.enc` (plain for v1; note in `docs/api-auth.md` as plan-scope limitation).
+
+### 8. SQLite schema — drizzle definitions
+
+**Tests first** (`src/db/schema.test.ts`):
+- `schema includes all GitHub tables (list 18 expected table names)`
+- `schema includes all Jira tables (list 12 expected table names)`
+- `schema includes all shared tables (users, teams, team_members, user_mapping, sync_watermarks, http_cache)`
+- `every table has a primary key`
+- `every GitHub table has a raw_json TEXT column`
+- `every Jira table (except junction/shared) has a raw_json TEXT column`
+- `foreign keys declared on junction tables`
+
+**Implementation** (`src/db/schema.ts`):
+- Shared tables:
+  - `users(id PK, login UNIQUE, type TEXT, name TEXT, email TEXT, raw_json TEXT)`
+  - `teams(id PK autoincrement, name UNIQUE, timezone TEXT, working_days TEXT, working_hours TEXT, holidays_json TEXT)`
+  - `team_members(team_id FK, user_id FK, PK(team_id, user_id))`
+  - `user_mapping(github_user_id FK, jira_account_id TEXT, confidence TEXT, verified INTEGER, PK(github_user_id))`
+  - `sync_watermarks(resource_kind TEXT, scope_key TEXT, last_updated_at TEXT, last_cursor TEXT, PK(resource_kind, scope_key))`
+  - `http_cache(url TEXT PK, etag TEXT, last_modified TEXT, fetched_at TEXT)`
+- GitHub tables (prefix `gh_`):
+  - `gh_repositories(id PK, full_name UNIQUE, owner_login, default_branch, private INTEGER, archived INTEGER, pushed_at TEXT, raw_json TEXT)`
+  - `gh_pull_requests(id PK, repo_id FK, number, state, draft INTEGER, merged INTEGER, merged_at, closed_at, created_at, updated_at, user_id FK, title, body, base_ref, head_ref, base_sha, head_sha, merge_commit_sha, additions INTEGER, deletions INTEGER, changed_files INTEGER, commits_count INTEGER, author_association TEXT, mergeable_state TEXT, review_decision TEXT, auto_merge_enabled INTEGER, raw_json TEXT, UNIQUE(repo_id, number))`
+  - `gh_pr_labels(pr_id FK, label_name, PK(pr_id, label_name))`
+  - `gh_pr_assignees(pr_id FK, user_id FK, PK(pr_id, user_id))`
+  - `gh_pr_requested_reviewers(pr_id FK, user_id INTEGER, team_id INTEGER, kind TEXT)` — user_id XOR team_id
+  - `gh_reviews(id PK, pr_id FK, user_id FK, state, submitted_at, commit_id, body, author_association, raw_json)`
+  - `gh_review_comments(id PK, pr_id FK, review_id FK NULL, in_reply_to_id INTEGER, user_id FK, path, position INTEGER, original_position INTEGER, line INTEGER, original_line INTEGER, start_line INTEGER, side, commit_id, original_commit_id, body, created_at, updated_at, raw_json)`
+  - `gh_issue_comments(id PK, issue_or_pr_id INTEGER, repo_id FK, user_id FK, body, created_at, updated_at, author_association, raw_json)`
+  - `gh_commits(sha PK, repo_id FK, author_user_id FK NULL, author_name, author_email, authored_at, committer_user_id FK NULL, committer_name, committer_email, committed_at, message, tree_sha, additions INTEGER, deletions INTEGER, total INTEGER, raw_json)`
+  - `gh_commit_parents(child_sha FK, parent_sha, ordinal INTEGER, PK(child_sha, parent_sha))`
+  - `gh_pr_commits(pr_id FK, sha FK, ordinal INTEGER, PK(pr_id, sha))`
+  - `gh_issues(id PK, repo_id FK, number, state, state_reason, title, body, user_id FK, created_at, updated_at, closed_at, closed_by_user_id, milestone_id INTEGER, is_pr INTEGER, raw_json, UNIQUE(repo_id, number))`
+  - `gh_timeline_events(id PK autoincrement, issue_or_pr_id INTEGER, repo_id FK, event TEXT, actor_user_id FK NULL, created_at, commit_sha TEXT, external_id TEXT NULL, raw_json)` — `external_id` dedupes across re-fetches.
+  - `gh_workflow_runs(id PK, repo_id FK, workflow_id INTEGER, name, head_branch, head_sha, event, status, conclusion, run_number INTEGER, run_attempt INTEGER, run_started_at, created_at, updated_at, triggering_actor_id FK NULL, raw_json)`
+  - `gh_check_runs(id PK, repo_id FK, head_sha, status, conclusion, name, started_at, completed_at, check_suite_id INTEGER, app_slug TEXT, raw_json)`
+  - `gh_deployments(id PK, repo_id FK, sha, ref, environment, task, creator_id FK NULL, production_environment INTEGER, transient_environment INTEGER, created_at, updated_at, raw_json)`
+  - `gh_deployment_statuses(id PK, deployment_id FK, state, environment, environment_url TEXT, creator_id FK NULL, created_at, updated_at, raw_json)`
+  - `gh_statuses(id PK, repo_id FK, sha, state, context, description, target_url, creator_id FK NULL, created_at, updated_at, raw_json)`
+- Jira tables (prefix `jira_`):
+  - `jira_projects(id PK, key UNIQUE, name, project_type_key, simplified INTEGER, style TEXT, lead_account_id TEXT, raw_json)`
+  - `jira_project_versions(id PK, project_id FK, name, released INTEGER, release_date TEXT, archived INTEGER, raw_json)`
+  - `jira_project_components(id PK, project_id FK, name, lead_account_id TEXT, raw_json)`
+  - `jira_boards(id PK, name, type TEXT, project_id FK NULL, filter_id INTEGER, raw_json)`
+  - `jira_board_columns(board_id FK, ordinal INTEGER, name TEXT, status_ids_json TEXT, min_wip INTEGER NULL, max_wip INTEGER NULL, PK(board_id, ordinal))`
+  - `jira_sprints(id PK, origin_board_id FK, name, state TEXT, goal TEXT, start_date TEXT, end_date TEXT, complete_date TEXT, created_date TEXT, raw_json)`
+  - `jira_issues(id PK, key UNIQUE, project_id FK, issuetype TEXT, status_id TEXT, status_name TEXT, status_category_key TEXT, priority TEXT, resolution TEXT NULL, reporter_account_id TEXT, assignee_account_id TEXT NULL, creator_account_id TEXT, created TEXT, updated TEXT, resolutiondate TEXT NULL, duedate TEXT NULL, parent_key TEXT NULL, story_points REAL NULL, raw_json)`
+  - `jira_issue_changelog(id PK, issue_id FK, author_account_id TEXT, created TEXT, items_json TEXT, raw_json)` — `items_json` is the array of per-field changes.
+  - `jira_comments(id PK, issue_id FK, author_account_id TEXT, created TEXT, updated TEXT, body_adf TEXT, raw_json)`
+  - `jira_worklogs(id PK, issue_id FK, author_account_id TEXT, created TEXT, updated TEXT, started TEXT, time_spent_seconds INTEGER, raw_json)`
+  - `jira_users(account_id PK, display_name TEXT, email_address TEXT NULL, account_type TEXT, active INTEGER, raw_json)`
+  - `jira_fields(id PK, key TEXT, name TEXT, custom INTEGER, schema_type TEXT, schema_custom TEXT, raw_json)` — the custom-field registry.
+
+### 9. DB client + migration runner
+
+**Tests first** (`src/db/client.test.ts`):
+- `open(path) creates a new SQLite file and runs migrations up to head`
+- `open is idempotent — reopening does nothing`
+- `foreign_keys pragma is ON`
+- `journal_mode=WAL is set`
+
+**Implementation** (`src/db/client.ts`):
+- `openDatabase(path: string): { db: Database; drizzle: BetterSQLite3Database }`
+- Sets `PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000`.
+- Runs migrations from `src/db/migrations/` via `drizzle-kit migrate`.
+
+**Migration** (`src/db/migrations/0001_initial.sql`):
+- Generated via `pnpm db:generate` from the schema.
+- Committed to repo.
+
+### 10. CLI shell
+
+**Tests first** (`src/cli/index.test.ts`):
+- `dev-metrics --help prints commands: init, sync, serve`
+- `dev-metrics --version prints from package.json`
+- `unknown subcommand exits non-zero with suggestion`
+
+**Tests first** (`src/cli/init.test.ts`):
+- `init --force overwrites existing config`
+- `init without --force prompts to overwrite; declining exits 0 with no changes`
+- `init writes dev-metrics.config.yaml, creates dev-metrics.db, runs migrations`
+- `init prompts for GitHub token and stores in keychain (mocked)`
+- `init prompts for Jira URL + email + token and stores in keychain`
+- `init DOES NOT validate credentials in this plan (plans 2 and 3 add validation)` — test is a stub asserting no HTTP is made.
+
+**Implementation** (`src/cli/index.ts`):
+- Commander setup; wires `init`, `sync`, `serve` subcommands.
+- Global `--verbose`/`-v` sets log level.
+
+**Implementation** (`src/cli/init.ts`):
+- Prompts via `prompts` package: GitHub token (optional — can skip), Jira base URL + email + token (optional).
+- Writes stored credentials to keychain under accounts `github` / `jira`.
+- Writes `dev-metrics.config.example.yaml` and creates `dev-metrics.config.yaml` if absent.
+- Creates `dev-metrics.db` and runs migrations.
+- Exits with summary log of what was done.
+
+**Stub** (`src/cli/sync.ts`):
+- Parses flags: `--from`, `--to`, `--repos`, `--jira-projects`, `--source` (`all`|`github`|`jira`), `--full-resync`.
+- Logs the parsed args and exits 0.
+- File header comment: `// Real ingestion is added by plans 2 and 3`.
+
+**Stub** (`src/cli/serve.ts`):
+- Parses `--port` (default 4711).
+- Logs "serve not yet implemented" and exits 1.
+- File header comment: `// HTTP server is added by plan 4`.
+
+### 11. Docs scaffold
+
+- `README.md` — project intro, install (pnpm install), quickstart (init → sync → serve placeholder), stance on individual metrics, link to `docs/anti-patterns.md` (file created empty in plan 5).
+- `CHANGELOG.md` — first entry: `0.1.0 — foundation (scaffolding, schema, CLI shell)`.
+- `docs/architecture.md` — scaffold with "Data flow" diagram stub + link to schema file + list of later plans.
+- `docs/configuration.md` — full schema reference for the YAML config (teams, timezone, deploy strategies, filters).
+- `LICENSE` — MIT.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/util/logger.test.ts`: ~4 tests
+- [ ] `src/util/progress.test.ts`: ~4 tests
+- [ ] `src/util/dates.test.ts`: ~5 tests (one skipped for business-hours stub)
+- [ ] `src/config/load.test.ts`: ~5 tests
+- [ ] `src/credentials/keyring.test.ts`: ~4 tests (mocked keyring)
+- [ ] `src/db/schema.test.ts`: ~7 tests (table presence + shape)
+- [ ] `src/db/client.test.ts`: ~4 tests
+- [ ] `src/cli/index.test.ts`: ~3 tests
+- [ ] `src/cli/init.test.ts`: ~5 tests (mocked keyring + mocked prompts)
+- [ ] `tests/sanity.test.ts`: 1 test
+
+### Integration tests
+- [ ] `tests/integration/keyring.integration.test.ts` — exercises real OS keychain, skipped in CI unless `RUN_KEYCHAIN_INTEGRATION=1`.
+- [ ] `tests/integration/init.integration.test.ts` — runs `init` end-to-end in a temp dir; verifies config file + DB file + migrations applied. No network.
+
+### Acceptance tests
+- [ ] Running `pnpm test` passes with no failures.
+- [ ] Running `pnpm typecheck` passes with strict mode.
+- [ ] Running `pnpm lint` passes with no Biome errors.
+- [ ] Running `pnpm dev-metrics init --force` in an empty directory produces a valid config file and a migrated SQLite DB.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `pnpm install && pnpm build` completes with exit code 0.
+2. `pnpm typecheck` reports zero errors in strict mode.
+3. `pnpm lint` passes with no Biome diagnostics.
+4. `pnpm test` executes all unit + integration tests green (integration keychain test skipped by default).
+5. CI workflow runs typecheck + lint + test on Node 22 and passes on an empty-commit push.
+6. `pnpm dev-metrics --help` prints a command list including `init`, `sync`, `serve`.
+7. `pnpm dev-metrics init` (non-interactive via `--skip-prompts`) creates `dev-metrics.db`, runs all migrations to head, writes an example config file.
+8. Opening `dev-metrics.db` in `sqlite3` CLI and running `.schema` shows every table listed in task 8 with the correct column types and constraints.
+9. `pnpm dev-metrics sync --source github` (stub) exits 0 with a log line; no HTTP requests made.
+10. `pnpm dev-metrics serve` (stub) exits 1 with a "not yet implemented" message.
+11. All new/modified code has corresponding tests.
+12. All documentation listed in "Documentation Impact" has been updated.
+
+**Partial-state criterion:**
+- The SQLite schema contains all GitHub + Jira tables with `raw_json` columns, but no rows are inserted — schema is reviewable as a dormant artifact. Plans 2 and 3 populate it.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `README.md` | Create scaffold: project description, quickstart placeholder, anti-pattern stance, contribution notes. |
+| `CHANGELOG.md` | Create, first entry `0.1.0 — foundation`. |
+| `docs/architecture.md` | Create scaffold: "Data flow" section describing planned CLI → SQLite → server → UI pipeline; link to schema file. |
+| `docs/configuration.md` | Create: YAML config reference (schema, examples, env var expansion). |
+| `LICENSE` | Create MIT license. |
+| `dev-metrics.config.example.yaml` | Create example config with commented-out sections for GitHub, Jira, teams, deploy strategies, filters. |
+
+---
+
+## Out of Scope (this plan)
+
+- **Deferred to plan 2:** GitHub API client wiring, credential validation against GitHub, ETag-based conditional requests, all GitHub ingestion.
+- **Deferred to plan 3:** Jira API client wiring, credential validation against Jira, custom-field discovery, all Jira ingestion.
+- **Deferred to plan 4:** Metric computations, Hono server, `/api/*` routes, sync orchestration across both sources, business-hours full implementation, deploy-signal resolver, `serve` command body, `docs/metrics.md`, `docs/api-auth.md` credential-validation sections, `docs/sync.md`.
+- **Deferred to plan 5:** React dashboard, `docs/anti-patterns.md` body.
+- **Originally out of scope for the spec (repeated for clarity):** GitLab / Bitbucket / Azure DevOps; PagerDuty / Opsgenie; Slack; webhooks; Jira Server/DC; cloud-hosted deployment; user-facing auth on the web UI; write operations against either API.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [ ] AC #1
+- [ ] AC #2
+- [ ] AC #3
+- [ ] AC #4
+- [ ] AC #5
+- [ ] AC #6
+- [ ] AC #7
+- [ ] AC #8
+- [ ] AC #9
+- [ ] AC #10
+- [ ] AC #11
+- [ ] AC #12

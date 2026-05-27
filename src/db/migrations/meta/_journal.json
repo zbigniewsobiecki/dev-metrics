@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1776432387230,
+      "tag": "0000_tricky_boomerang",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1776581559022,
+      "tag": "0001_add_jira_github_links",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1776677000000,
+      "tag": "0002_add_jira_sprint_reports",
+      "breakpoints": true
+    }
+  ]
+}

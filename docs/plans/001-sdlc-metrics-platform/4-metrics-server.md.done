@@ -1,0 +1,462 @@
+---
+id: 001
+slug: sdlc-metrics-platform
+plan: 4
+plan_slug: metrics-server
+level: plan
+parent_spec: docs/specs/001-sdlc-metrics-platform.md
+depends_on: [2-github-ingest.md, 3-jira-ingest.md]
+status: done
+---
+
+# 001/4: Metrics engine + HTTP server — DORA, flow, cycle time, outliers, bottlenecks, hotspots
+
+> Part 4 of 5 in the 001-sdlc-metrics-platform plan. See [parent spec](../../specs/001-sdlc-metrics-platform.md).
+
+## Summary
+
+Transforms raw SQLite data (populated by plans 2 and 3) into metrics, and exposes them over a local HTTP API. Implements the defensible core metric set from spec AC #5–15: DORA four keys, PR cycle time breakdown, flow metrics (throughput / WIP / flow efficiency / distribution), review coverage + depth, reopen/revert rates, outliers, bottlenecks, hotspots. Adds deploy-signal resolution with cascading fallbacks, business-hours math, bot filtering, prerequisite validation, and GitHub ↔ Jira user-identity auto-match. Finally, unifies `sync` orchestration across both sources.
+
+This plan ships a **curl-testable backend**. After this plan merges, an operator can run `sync` (no `--source` — both run in sequence) and then `serve`, and query `http://localhost:4711/api/metrics/dora?from=...&to=...&repos=...` and receive JSON. Plan 5 turns that into a UI.
+
+**Components delivered:**
+- `src/metrics/registry.ts` — CHAOSS-aligned metric registry (id, definition, formula, prerequisites, proxy sources)
+- `src/metrics/prerequisites.ts` — computability checks
+- `src/metrics/business-hours.ts` — full DST-safe implementation (stubbed in plan 1)
+- `src/metrics/bot-filter.ts` — bot identification + exclusion helper
+- `src/metrics/deploy-signal.ts` — cascading resolver: Deployments API → default-branch merges → tagged releases
+- `src/metrics/dora.ts`, `src/metrics/pr-cycle.ts`, `src/metrics/flow.ts`, `src/metrics/review-health.ts`, `src/metrics/quality.ts`, `src/metrics/outliers.ts`, `src/metrics/bottlenecks.ts`, `src/metrics/hotspots.ts`
+- `src/metrics/distributions.ts` — P50/P75/P85/P95 percentile helpers around `simple-statistics`
+- `src/sync/orchestrator.ts` — unified GitHub + Jira sync
+- `src/user-mapping/auto-match.ts` — email-based auto-match; persistence to `user_mapping`
+- `src/server/app.ts` — Hono app
+- `src/server/routes/*.ts` — one file per metric family
+- `src/server/filters.ts` — filter parsing + normalization
+- `src/server/static.ts` — static-asset serving (bundled UI from plan 5 lives here)
+- `src/cli/serve.ts` — fleshed out from stub
+- Updates to `src/cli/sync.ts` (bare `sync` → orchestrator)
+- New tables: none (schema already complete in plan 1). No migration.
+- Updates to `docs/metrics.md` (canonical definitions), `docs/sync.md`, `docs/architecture.md`, `docs/anti-patterns.md`
+
+**Deferred to later plans in this spec:**
+- React dashboard consuming these endpoints (plan 5)
+- User-identity curation UI (plan 5 — the API is here; the UI is there)
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC #2 (orchestration for bare `sync`) — **full** (completes the chain started in plans 2, 3)
+- Spec AC #3 (`--full-resync`) — **full** (completes the chain)
+- Spec AC #5 (serve opens with DORA overview) — **partial** (the API serves it; plan 5 renders it)
+- Spec AC #6 (filter by timeframe/repo/project/team) — **partial** (filter parsing + normalization; plan 5 surfaces it)
+- Spec AC #7 (PR cycle time + bot toggle) — **partial** (compute)
+- Spec AC #8 (flow + prerequisite-not-met warning) — **partial** (compute + warnings)
+- Spec AC #9 (review health paired) — **partial** (compute)
+- Spec AC #10 (outlier view with drill-down) — **partial** (compute + drill API)
+- Spec AC #11 (bottleneck view) — **partial** (compute)
+- Spec AC #12 (hotspot view) — **partial** (compute)
+- Spec AC #14 (metadata: definition + N + proxy + CHAOSS) — **partial** (payload includes them)
+- Spec AC #15 (medians + percentiles, no lone means) — **partial** (compute enforces the shape)
+- Spec AC #16 (end-to-end sync within 30 min) — **full** (orchestrator ties both halves)
+- Spec AC #18 (refuse `serve` if DB empty) — **full**
+
+---
+
+## Depends On
+
+- Plan 2 (github-ingest) — provides populated `gh_*` tables.
+- Plan 3 (jira-ingest) — provides populated `jira_*` tables.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Metric registry
+
+**Tests first** (`src/metrics/registry.test.ts`):
+- `registry lists all v1 metrics: dora_df, dora_lt, dora_cfr, dora_mttr, pr_cycle_coding, pr_cycle_pickup, pr_cycle_review, pr_cycle_merge, flow_throughput, flow_wip, flow_efficiency, flow_distribution, review_coverage, review_depth_comments, review_depth_reviewers, review_depth_requested_changes, reopen_rate, revert_rate, outlier_pr_size, outlier_pr_age, outlier_ticket_cycle, outlier_ticket_hops, bottleneck_stale_pr, bottleneck_aging_ticket, bottleneck_reviewer_load, hotspot_churn_complexity`
+- `each metric has: id, name, definition, formula, unit, chaossId?, prerequisites[], proxySource?`
+- `chaossId populated for metrics with a CHAOSS equivalent (e.g., change-request-review-duration → pr_cycle_review)`
+- `getMetric('pr_cycle_pickup') returns structured metadata`
+
+**Implementation** (`src/metrics/registry.ts`):
+- `interface MetricMeta { id: string; name: string; definition: string; formula: string; unit: 'seconds'|'count'|'ratio'|'percent'; chaossId?: string; prerequisites: PrereqId[]; defaultDistribution?: 'median-p85'|'median-p95'|'none' }`
+- Registry keyed by `id`. Frozen object.
+
+### 2. Prerequisites validation
+
+**Tests first** (`src/metrics/prerequisites.test.ts`):
+- `checkPrereq('deploy-signal-available', {repoId}) returns {ok: true, source: 'deployments-api'|'default-branch-merges'|'release-tags'} OR {ok:false, reason:...}`
+- `checkPrereq('workflow-has-waiting-states', {boardId}) fails if no Kanban column maps to a waiting-category status`
+- `checkPrereq('issue-type-labels-available', {projectId}) checks distribution hygiene for flow_distribution`
+
+**Implementation** (`src/metrics/prerequisites.ts`):
+- `interface PrereqResult { id: string; ok: boolean; source?: string; reason?: string; evidence?: Record<string, unknown> }`
+- `checkPrereq(id, context, db): PrereqResult`
+
+### 3. Business hours — full implementation
+
+**Tests first** (`src/metrics/business-hours.test.ts`):
+- `unskip the plan-1 skipped test: business-hours delta respects working days`
+- `handles DST spring-forward + fall-back correctly (binary search over Intl.DateTimeFormat offsets)`
+- `holidays list excludes given days even if workingDay-of-week`
+- `empty config (null) returns wall-clock delta`
+- `start > end returns negative seconds`
+
+**Implementation** (upgrade `src/util/dates.ts` → `src/metrics/business-hours.ts`):
+- Move the full implementation to `src/metrics/business-hours.ts`.
+- Algorithm: iterate by day from start to end, intersecting each day's working-hours window in the target timezone; `Intl.DateTimeFormat` used to resolve tz-aware boundaries with DST.
+
+### 4. Bot filter
+
+**Tests first** (`src/metrics/bot-filter.test.ts`):
+- `isBot({login:'dependabot[bot]'}) returns true`
+- `isBot({type:'Bot'}) returns true`
+- `isBot({login:'alice'}) returns false`
+- `customPatterns config excludes logins matching regex`
+
+**Implementation** (`src/metrics/bot-filter.ts`):
+- `isBot(user, cfg?: FilterConfig): boolean`
+- Used as a WHERE-clause helper in every metric SQL.
+
+### 5. Deploy-signal resolver
+
+**Tests first** (`src/metrics/deploy-signal.test.ts`):
+- `resolveDeployEvents(repoId, {from, to}) prefers Deployments API when present (>= 1 successful deployment_status in range)`
+- `falls back to default-branch merges when Deployments API has no entries`
+- `falls back to release tags matching configured regex when neither above available`
+- `reports the chosen source in the result so API payloads can expose the proxy badge`
+- `empty result with source='none' when nothing matches`
+
+**Implementation** (`src/metrics/deploy-signal.ts`):
+- `interface DeployEvent { ts: Date; sha: string; source: 'deployments-api'|'default-branch-merges'|'release-tags'; rawId: string }`
+- `resolveDeployEvents(db, repoId, range, cfg): { events: DeployEvent[]; source: string; reason?: string }`
+
+### 6. Distributions helper
+
+**Tests first** (`src/metrics/distributions.test.ts`):
+- `percentiles([1,2,3,4,5,...,100]) returns {p50:50, p75:75, p85:85, p95:95}`
+- `percentiles([]) returns {n:0, p50:null, ...}`
+- `distribution payload always includes n; never includes a bare arithmetic mean`
+- `distribution shape matches {n, min, p50, p75, p85, p95, max} — no mean key present`
+
+**Implementation** (`src/metrics/distributions.ts`):
+- `percentiles(values: number[]): Distribution`
+- `interface Distribution { n: number; min: number|null; p50: number|null; p75: number|null; p85: number|null; p95: number|null; max: number|null }` — deliberately no `mean` field.
+
+### 7. DORA metrics
+
+**Tests first** (`src/metrics/dora.test.ts`):
+- `computeDeploymentFrequency per-repo per-week returns counts from resolveDeployEvents`
+- `computeLeadTimeForChanges attributes each PR's merge commit SHA to its landed deploy; LT = deploy_ts - first_commit_authored_at; distribution returned`
+- `LT uses P50 + P85 + P95; no mean exposed`
+- `computeChangeFailureRate = deploys_with_failure_or_rollback / total_deploys; rollback = revert PR title starts with "Revert" + merged + its merge_commit present on default branch`
+- `computeMTTR = median(rollback_ts - failed_deploy_ts) when both detectable`
+- `all four DORA results include {prereq: PrereqResult, proxy: DeployEventSource, sample_n}`
+- `no repo with deploy-signal-not-available returns ok:false for all four`
+
+**Implementation** (`src/metrics/dora.ts`):
+- `computeDora(db, scope: MetricScope): Promise<DoraResult>`
+- `DoraResult = { df: TimeSeries<number>; lt: Distribution & {source: string}; cfr: {value: number; n: number; source: string}; mttr: Distribution & {source: string}; prereqs: PrereqResult[] }`
+- SQL lives in `src/metrics/sql/dora.sql.ts` (tagged-template SQL helpers).
+
+### 8. PR cycle time breakdown
+
+**Tests first** (`src/metrics/pr-cycle.test.ts`):
+- `computePrCycle returns {coding, pickup, review, merge} distributions`
+- `coding = pr.created_at - min(pr_commits.authored_at) OR pr.created_at if no commits`
+- `pickup = min(review.submitted_at where user != pr.author) - ready_for_review_ts (from timeline) OR pr.created_at`
+- `review = max(review.submitted_at where state='APPROVED') - min(review.submitted_at) where user != author`
+- `merge = pr.merged_at - max(review.submitted_at where state='APPROVED')`
+- `draft PRs have pickup measured from ready_for_review event, not from pr.created_at`
+- `bot PRs excluded by default; bot-included variant present when includeBots=true`
+- `PRs without any non-author review have pickup=null (reported in sample_n_null)`
+- `business-hours mode applied when cfg.businessHours=true`
+
+**Implementation** (`src/metrics/pr-cycle.ts`):
+- `computePrCycle(db, scope, opts): Promise<PrCycleResult>`
+- Complex SQL with timeline-event joins for `ready_for_review` reconstruction.
+
+### 9. Flow metrics
+
+**Tests first** (`src/metrics/flow.test.ts`):
+- `throughput per week = count of issues entering status_category='done' in that week`
+- `wip(t) = count of issues where status_category='indeterminate' at time t` — sampled daily over range
+- `flowEfficiency = sum(time in active statuses) / sum(time in active+waiting statuses); requires waiting-state prereq`
+- `flowDistribution = count by (issuetype grouped into feature|defect|debt|risk) per week — requires label hygiene prereq`
+- `Little's Law sanity check: avg(wip) / avg(throughput) ≈ avg(cycle_time) within tolerance, warning if divergent`
+- `prerequisites failures produce ok:false payload, not zeros`
+
+**Implementation** (`src/metrics/flow.ts`):
+- `computeFlow(db, scope, cfg): Promise<FlowResult>`
+- Status transitions derived from `jira_issue_changelog.items_json` (parsed inline).
+- Work-type grouping config in `cfg.workTypeMap: Record<issuetypeName, 'feature'|'defect'|'debt'|'risk'>` — operator-provided, with sensible defaults (Bug→defect, Story/Task→feature, Debt label→debt, …).
+
+### 10. Review health
+
+**Tests first** (`src/metrics/review-health.test.ts`):
+- `computeReviewCoverage returns prs_with_1+_nonauthor_review / total_prs; paired with computeReviewDepth`
+- `review_depth_comments = distribution of comment counts per PR (inline + issue comments, excluding bots)`
+- `review_depth_reviewers = distribution of distinct reviewer count per PR`
+- `requested_changes_rate = prs_with_any_state=CHANGES_REQUESTED / total_prs`
+- `coverage + depth are returned together; API refuses to return either alone`
+
+**Implementation** (`src/metrics/review-health.ts`):
+- `computeReviewHealth(db, scope, cfg): Promise<ReviewHealthResult>`
+- Shape: `{ coverage, depthComments, depthReviewers, requestedChangesRate }` — all four always populated; no partial shape.
+
+### 11. Quality metrics
+
+**Tests first** (`src/metrics/quality.test.ts`):
+- `reopen_rate = jira_issues where changelog has status done→in-progress transition / total_closed`
+- `revert_rate = prs where title starts with 'Revert' or has a revert-of-merge-commit relation / merged_prs`
+- `both produce distributions across weeks + totals`
+
+**Implementation** (`src/metrics/quality.ts`):
+- `computeQuality(db, scope, cfg): Promise<QualityResult>`
+
+### 12. Outliers
+
+**Tests first** (`src/metrics/outliers.test.ts`):
+- `outlierPrSize returns PRs whose (additions+deletions) > P95 of scope cohort`
+- `outlierPrAge returns open PRs where now - updated_at > P95 of merged-cohort cycle times`
+- `outlierTicketCycle returns tickets whose cycle_time > P95 of their issuetype cohort`
+- `outlierTicketHops returns tickets with > P95 status-transition count`
+- `drill queries (getPr(id), getTicket(id)) return the full reconstructed timeline for a single item`
+
+**Implementation** (`src/metrics/outliers.ts`):
+- `computeOutliers(db, scope, cfg): Promise<OutliersResult>`
+- Drill queries: `getPrDetail(db, prId)`, `getTicketDetail(db, issueId)`.
+
+### 13. Bottlenecks
+
+**Tests first** (`src/metrics/bottlenecks.test.ts`):
+- `stalePrs returns PRs with no activity > N days (configurable, default 7)`
+- `agingTickets returns tickets whose time-in-current-column > historical P85 for that column`
+- `reviewerLoad returns open-review-request count per reviewer (labeled operational, not performance)`
+- `bottlenecks payload includes the operational-triage warning flag, to be rendered by plan 5`
+
+**Implementation** (`src/metrics/bottlenecks.ts`):
+- `computeBottlenecks(db, scope, cfg): Promise<BottlenecksResult>`
+- Result includes `ui_hint: 'operational-triage'` flag so plan 5 renders the right label.
+
+### 14. Hotspots
+
+**Tests first** (`src/metrics/hotspots.test.ts`):
+- `hotspotScore(file) = churn(commits touching file in window) × complexity_proxy(LOC mean + indentation depth proxy OR avg additions+deletions per touch)`
+- `top-N ranked`
+- `lockfiles + vendored paths excluded via default ignore-list (configurable)`
+
+**Implementation** (`src/metrics/hotspots.ts`):
+- `computeHotspots(db, scope, cfg): Promise<HotspotsResult>`
+- Complexity proxy: average of per-commit `additions + deletions` on that file (cheap; `raw_json` of commits stored but we use `gh_commits.additions/deletions` aggregated by joining through commit-files — note: file-level stats require `GET /repos/:owner/:repo/commits/:sha` with files expanded; plan 2 opt-in flag required. Document this prerequisite.)
+
+### 15. User-identity auto-match
+
+**Tests first** (`src/user-mapping/auto-match.test.ts`):
+- `autoMatchByEmail matches GitHub user.email (lowercased) with Jira user.emailAddress (lowercased)`
+- `writes rows to user_mapping with confidence='email-exact'`
+- `does not overwrite entries with verified=1`
+- `unmatched users remain unmapped (no row)`
+
+**Implementation** (`src/user-mapping/auto-match.ts`):
+- `runAutoMatch(db): Promise<{ matched: number; skipped: number }>`
+- API endpoint: `PATCH /api/user-mapping/:github_user_id` updates the `jira_account_id` + `verified=1` (used by plan 5).
+
+### 16. Sync orchestrator
+
+**Tests first** (`src/sync/orchestrator.test.ts`):
+- `syncAll runs syncGitHub and syncJira concurrently (not serially; they are independent)`
+- `progress reports interleave across both`
+- `runAutoMatch runs after both complete`
+- `partial failure in one source does not block the other; exit code non-zero with a summary of failures`
+- `fullResync flag cascades to both`
+
+**Implementation** (`src/sync/orchestrator.ts`):
+- `syncAll(db, credentials, scope, opts): Promise<{ github: SyncSummary; jira: SyncSummary; userMapping: AutoMatchSummary }>`
+
+**CLI wiring update** (`src/cli/sync.ts`):
+- Bare `sync` (no `--source` or `--source all`) invokes `syncAll`. Other branches unchanged.
+
+### 17. Hono server + routes
+
+**Tests first** (`src/server/app.test.ts`):
+- `app boots on configured port`
+- `GET /api/health returns {ok:true} and DB ready status`
+- `server refuses to start if sync_watermarks is empty (DB never synced) — exits non-zero with actionable error`
+- `server refuses to start if dev-metrics.db is missing`
+- `all /api/metrics/* routes accept filter query params and validate via Zod`
+
+**Tests first** (`src/server/routes/*.test.ts` — one per metric family):
+- `GET /api/metrics/dora?from=...&to=...&repos=... returns {df, lt, cfr, mttr, meta}`
+- `meta includes {definition, formula, chaossId, prereq, proxy, n} per metric`
+- `routes for pr-cycle, flow, review-health, quality, outliers, bottlenecks, hotspots`
+- `drill routes: GET /api/pulls/:id → full PR detail with reconstructed timeline; GET /api/issues/:id → full ticket detail`
+- `user-mapping routes: GET + PATCH /api/user-mapping/*`
+- `unknown route returns 404 JSON`
+- `500 responses include an error code but never leak stack traces in production`
+
+**Implementation** (`src/server/app.ts`):
+- Hono app with global middleware: request logger, Zod-backed param validation, CORS for `localhost:*`.
+- `/api/metrics/:family` routes load the corresponding `compute*` function and shape the response.
+- `/api/pulls/:id`, `/api/issues/:id` drill endpoints.
+- `/api/user-mapping` and `/api/user-mapping/:ghUserId` CRUD.
+- `/api/health`.
+
+**Implementation** (`src/server/filters.ts`):
+- `parseFilters(query): MetricScope`
+- Zod schema: `{ from: Date; to: Date; repos?: string[]; jiraProjects?: string[]; team?: string; includeBots?: boolean; businessHours?: boolean }`.
+
+**Implementation** (`src/server/static.ts`):
+- Serves `dist/web/` as static assets with SPA fallback to `index.html`. Falls back to "UI not built" page if directory absent (plan 5 ships the build).
+
+### 18. Serve command
+
+**Tests first** (`src/cli/serve.test.ts`):
+- `serve refuses to start on empty DB with actionable error`
+- `serve starts on port 4711 by default`
+- `--port override respected`
+- `server shutdown is graceful on SIGINT (tests with a fake signal)`
+
+**Implementation** (`src/cli/serve.ts`):
+- Replaces plan-1 stub.
+- Loads config, opens DB, validates non-empty, starts Hono app.
+
+### 19. Integration tests
+
+**Tests first** (`tests/integration/metrics-api.integration.test.ts`):
+- Seeds DB with a realistic fixture (output of plans 2 + 3 MSW runs committed as a `tests/fixtures/seed.db`).
+- Boots server.
+- Exercises each `/api/metrics/*` endpoint and asserts:
+  - 200 with expected shape
+  - `meta.definition` non-empty
+  - `meta.prereq.ok` true for cases where prerequisites met; false (with reason) otherwise
+  - Distributions contain `p50/p85/p95`, never `mean`
+  - Bot-excluded vs bot-included counts differ
+- Exercises drill endpoints on a known PR and ticket.
+- Exercises user-mapping PATCH.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/metrics/registry.test.ts`: ~4 tests
+- [ ] `src/metrics/prerequisites.test.ts`: ~4 tests
+- [ ] `src/metrics/business-hours.test.ts`: ~5 tests
+- [ ] `src/metrics/bot-filter.test.ts`: ~4 tests
+- [ ] `src/metrics/deploy-signal.test.ts`: ~5 tests
+- [ ] `src/metrics/distributions.test.ts`: ~4 tests
+- [ ] `src/metrics/dora.test.ts`: ~7 tests
+- [ ] `src/metrics/pr-cycle.test.ts`: ~9 tests
+- [ ] `src/metrics/flow.test.ts`: ~6 tests
+- [ ] `src/metrics/review-health.test.ts`: ~5 tests
+- [ ] `src/metrics/quality.test.ts`: ~3 tests
+- [ ] `src/metrics/outliers.test.ts`: ~5 tests
+- [ ] `src/metrics/bottlenecks.test.ts`: ~4 tests
+- [ ] `src/metrics/hotspots.test.ts`: ~3 tests
+- [ ] `src/user-mapping/auto-match.test.ts`: ~4 tests
+- [ ] `src/sync/orchestrator.test.ts`: ~5 tests
+- [ ] `src/server/app.test.ts`: ~5 tests
+- [ ] `src/server/routes/dora.test.ts`: ~3 tests
+- [ ] `src/server/routes/pr-cycle.test.ts`: ~3 tests
+- [ ] `src/server/routes/flow.test.ts`: ~3 tests
+- [ ] `src/server/routes/review-health.test.ts`: ~3 tests
+- [ ] `src/server/routes/quality.test.ts`: ~2 tests
+- [ ] `src/server/routes/outliers.test.ts`: ~3 tests
+- [ ] `src/server/routes/bottlenecks.test.ts`: ~3 tests
+- [ ] `src/server/routes/hotspots.test.ts`: ~2 tests
+- [ ] `src/server/routes/drill.test.ts`: ~3 tests
+- [ ] `src/server/routes/user-mapping.test.ts`: ~3 tests
+- [ ] `src/server/filters.test.ts`: ~4 tests
+- [ ] `src/cli/serve.test.ts`: ~4 tests
+
+### Integration tests
+- [ ] `tests/integration/metrics-api.integration.test.ts`: ~15 assertion blocks (one per endpoint).
+
+### Acceptance tests
+- [ ] `pnpm dev-metrics sync` (bare) against real data populates GitHub + Jira + user_mapping.
+- [ ] `curl http://localhost:4711/api/metrics/dora?from=2026-01-01&to=2026-04-01&repos=owner/a` returns valid JSON with all four DORA metrics + meta.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `pnpm dev-metrics sync` (no `--source`) orchestrates GitHub + Jira ingestion concurrently and runs user-identity auto-match afterward; exits 0 on success.
+2. Partial failure in one source does not abort the other; exit code is non-zero with a summary of failures.
+3. `pnpm dev-metrics serve` starts a local HTTP server on port 4711 (configurable) when the DB has been synced; exits non-zero with actionable guidance when the DB is empty or missing.
+4. `GET /api/metrics/dora` returns all four DORA metrics plus `meta` including definition, formula, CHAOSS ID (where applicable), prerequisite result, proxy source badge, and sample size `n`.
+5. `GET /api/metrics/pr-cycle` returns coding/pickup/review/merge distributions with `p50/p75/p85/p95` — no `mean` key anywhere in the response.
+6. `GET /api/metrics/flow` returns throughput, WIP series, flow efficiency (or `prereq.ok:false` with reason), and flow distribution. Returns a Little's-Law sanity payload.
+7. `GET /api/metrics/review-health` always returns coverage + depth together; there is no endpoint for coverage alone.
+8. `GET /api/metrics/quality` returns reopen_rate and revert_rate.
+9. `GET /api/metrics/outliers` returns the four outlier categories with drillable IDs; `GET /api/pulls/:id` and `GET /api/issues/:id` reconstruct full histories.
+10. `GET /api/metrics/bottlenecks` returns stale-PR, aging-ticket, reviewer-load lists with an `ui_hint: 'operational-triage'` flag.
+11. `GET /api/metrics/hotspots` returns the top-N churn × complexity list for the scope.
+12. `GET /api/user-mapping` lists auto-matched pairs; `PATCH /api/user-mapping/:ghUserId` sets `verified=1`.
+13. `GET /api/health` returns 200 with DB-ready status.
+14. Deploy-signal resolution uses Deployments API when available, falls back to default-branch merges, then to release-tag pattern — and reports the chosen source in every affected metric's `meta.proxy` field.
+15. Business-hours configuration, when present in team config, is applied to pickup time and review response time but not to issue lead time (spec decision #12).
+16. Bot filtering on by default; `?includeBots=true` flips to include them.
+17. On a seeded test DB, the full `/api/metrics/*` suite returns in under 2 seconds cumulative (performance smoke).
+18. `pnpm typecheck`, `pnpm lint`, `pnpm test` all pass.
+19. All new/modified code has corresponding tests.
+20. All documentation listed in "Documentation Impact" has been updated.
+
+**Partial-state criterion:**
+- After this plan merges but before plan 5, the backend is curl-testable end to end. Running `serve` on a populated DB produces working JSON endpoints. No UI yet.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/metrics.md` | Create: canonical metric definitions. For each metric: CHAOSS ID, formula, prerequisites, proxy sources, why-it-matters, known pitfalls, default percentile choice. This is the single source of truth referenced from the UI. |
+| `docs/sync.md` | Expand: orchestrator section (concurrent GitHub + Jira, user-identity auto-match step, summary report format). |
+| `docs/architecture.md` | Expand: "Metrics engine" + "HTTP API" subsections; route list; filter grammar. |
+| `docs/anti-patterns.md` | Create: explicit statement of what the API will not expose (no individual rankings, no lone means, no proxies without disclosure) and why, with references to *Accelerate*, SPACE, Goodhart. Referenced from `README.md`. |
+| `docs/configuration.md` | Expand: deploy-signal strategy config per repo; work-type mapping (feature/defect/debt/risk) overrides; business-hours + holidays config. |
+| `CHANGELOG.md` | Entry: `0.4.0 — metrics engine + HTTP API`. |
+| `README.md` | Update: `serve` is now real; curl example; link to `docs/metrics.md`. |
+
+---
+
+## Out of Scope (this plan)
+
+- **Deferred to plan 5:** React dashboard, UI components, user-identity curation UI, visual rendering of the `operational-triage` flag, metric-definition tooltips, filter bar, screenshots in README.
+- **Not addressed (v2):**
+  - SPACE satisfaction/survey integration.
+  - Environment-labeled defect escape rate.
+  - Incident-tool integrations (PagerDuty, Opsgenie) for CFR/MTTR.
+  - Weekly reconcile for hard-deleted Jira issues.
+  - Webhook receiver.
+  - Multi-user auth.
+- **Originally out of scope for the spec (repeated):** No engineer leaderboards; no individual performance rankings; no writes to GitHub or Jira; no cloud deployment.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [ ] AC #1
+- [ ] AC #2
+- [ ] AC #3
+- [ ] AC #4
+- [ ] AC #5
+- [ ] AC #6
+- [ ] AC #7
+- [ ] AC #8
+- [ ] AC #9
+- [ ] AC #10
+- [ ] AC #11
+- [ ] AC #12
+- [ ] AC #13
+- [ ] AC #14
+- [ ] AC #15
+- [ ] AC #16
+- [ ] AC #17
+- [ ] AC #18
+- [ ] AC #19
+- [ ] AC #20

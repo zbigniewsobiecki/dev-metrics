@@ -1,0 +1,250 @@
+---
+id: 006
+slug: flow-efficiency-config-driven
+plan: 2
+plan_slug: classifier-and-compute
+level: plan
+parent_spec: docs/specs/006-flow-efficiency-config-driven.md
+depends_on: [1-schema-and-walker.md]
+status: done
+---
+
+# 006/2: Classifier + real flow-efficiency computation
+
+> Part 2 of 3 in the `006-flow-efficiency-config-driven` plan. See [parent spec](../../specs/006-flow-efficiency-config-driven.md).
+
+## Summary
+
+This plan takes `flow_efficiency` from placeholder to computed. It does three things.
+
+First, it introduces a pure classifier module (`src/metrics/classifier.ts`) that maps a Jira status name + its `statusCategoryKey` + the operator's `flow.columnRoles` entries to a role + optional gate cause. First-match-wins across the `columnRoles` array; on miss, fall back to the Jira `statusCategory` rule already documented in the config schema (`done→terminal`, `new→backlog`, `indeterminate→active-work`, `null→unknown`). The classifier knows nothing about any specific status name; it only knows the rules.
+
+Second, it rewrites the flow-efficiency branch of `computeFlow` in `src/metrics/flow.ts`. For each issue resolved in the window, walk its status history via `walkStatusHistory` (from plan 1), classify each segment's status, and accumulate active seconds, per-`gateKind` gate seconds, and per-status unclassified seconds. Emit a scalar ratio, a fixed-5-category breakdown (even categories with zero seconds appear so downstream charts stay stable), an internal-only companion ratio (external-blocker time removed from both sides), an unclassified-status list, and a `reason` string that narrates the no-config and/or unclassified-status cases. The existing three fields (`value`, `prereqOk`, `reason`) keep their names, types, and meanings. Everything else is new.
+
+Third, it threads the `config` object from the caller into `computeFlow` — one extra parameter on the function, one-line change at the `handlers.ts` call site. The query envelope downstream consumes the augmented `FlowResult` without changes; only the flow-efficiency section within it grows.
+
+After plan 2 merges, `dev-metrics get flow_efficiency --json` returns a real ratio with a breakdown. Operators will see the change immediately. Documentation describing it still lives in plan 3.
+
+**Components delivered:**
+- `src/metrics/classifier.ts` (new) — pure classification function
+- `src/metrics/classifier.test.ts` (new) — classifier unit tests
+- `src/metrics/flow.ts` — rewritten flow-efficiency branch; extended `FlowResult.flowEfficiency` shape
+- `src/metrics/flow.test.ts` (new) — integration tests on a real SQLite tmpdir DB
+- `src/query/handlers.ts` — `runFlow(db, scope, cfg)` signature + forwarded config
+- `src/query/handlers.test.ts` — extend call-site test to cover the new signature
+- `src/metrics/registry.test.ts` — update any snapshot that captures the `flow_efficiency` result shape
+
+**Deferred to later plans in this spec:**
+- All documentation updates (`docs/metrics.md`, `docs/configuration.md`, `docs/architecture.md`, `docs/anti-patterns.md`) → plan 3
+- Example-config expansion demonstrating the five `gateKind` buckets → plan 3
+- README + architecture-diagram updates → plan 3
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC **#1** (non-null scalar when the DB has a resolution + changelog in-window) — **full**
+- Spec AC **#2** (breakdown across the five gate causes, zero-fills included) — **full**
+- Spec AC **#3** (internal-only companion ratio) — **full**
+- Spec AC **#4** (no-config fallback via `statusCategory`) — **full**
+- Spec AC **#5** (unclassified statuses surfaced in output) — **full**
+- Spec AC **#6** (re-run determinism) — **full** (tested directly)
+- Spec AC **#7** (existing fields unchanged in type/name/semantics) — **partial**: plan 1 handled the schema side; this plan confirms the runtime output side by keeping `value | prereqOk | reason` intact while only adding new fields alongside.
+
+ACs **#8, #9, #10** are explicitly out of scope for this plan.
+
+---
+
+## Depends On
+
+- Plan 1 (`schema-and-walker`) — provides `GateKindSchema` type, the refine on `ColumnRoleEntrySchema`, and `walkStatusHistory`. Plan 2 imports all three.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Build the classifier
+
+**Tests first** (`src/metrics/classifier.test.ts`, new file):
+- `first-match-wins ordering` — two matching rules for the same status name; earlier rule's role is chosen.
+- `exact name match takes precedence when listed first over a later regex that would also match`.
+- `board-scoped match applied only when board id matches the caller's board; generic regex used otherwise`.
+- `returns role='gate' with gateKind='other' when a gate rule omits gateKind` (defensive default).
+- `returns role='terminal' for a status with statusCategoryKey='done' when no rule matches`.
+- `returns role='backlog' for statusCategoryKey='new' when no rule matches`.
+- `returns role='active-work' for statusCategoryKey='indeterminate' when no rule matches`.
+- `returns role='unknown' for a status with statusCategoryKey=null and no matching rule`.
+- `uppercase vs lowercase status names both match a case-insensitive regex rule`.
+- `rule with only namePattern (no name) matches via regex`; `rule with only name (exact) does not match a different string`.
+
+**Implementation** (`src/metrics/classifier.ts`, new file):
+- Export a type `ClassifiedRole = { role: 'active-work' | 'gate' | 'backlog' | 'terminal' | 'unknown'; gateKind?: GateKindSchema["infer"]; ruleIndex: number | null }`.
+- Export:
+  ```
+  classifyStatus(args: {
+    statusName: string | null;
+    statusCategoryKey: 'new' | 'indeterminate' | 'done' | null;
+    boardId?: number | null;
+    rules: readonly z.infer<typeof ColumnRoleEntrySchema>[];
+  }): ClassifiedRole
+  ```
+- Walk `rules` in order; for each, evaluate its `match.name`, `match.namePattern`, and `match.board` filters.
+- A rule matches when (a) every filter it specifies succeeds and (b) at least one of `name`/`namePattern` is specified (enforced already by schema).
+- On match: return `{ role: rule.role, gateKind: rule.gateKind, ruleIndex }` — if `role !== 'gate'`, `gateKind` is omitted.
+- On miss: map `statusCategoryKey` → role per the documented fallback (`done→terminal`, `new→backlog`, `indeterminate→active-work`, null or unknown → `unknown`). Return `ruleIndex: null`.
+- No regex compilation inside the hot loop — pre-compile `namePattern` once per call into an array parallel to `rules`.
+
+### 2. Extend `FlowResult.flowEfficiency` shape in `src/metrics/flow.ts`
+
+**Tests first** (via the rewritten `flow.ts`, exercised in the integration suite below):
+- The existing `value | prereqOk | reason` fields still appear, unchanged in name/type.
+
+**Implementation** (`src/metrics/flow.ts:8-15`):
+- Expand the `flowEfficiency` interface:
+  ```
+  flowEfficiency: {
+    value: number | null;
+    prereqOk: boolean;
+    reason?: string;
+    activeSeconds: number;
+    gateSeconds: number;
+    gateBreakdown: Array<{
+      kind: 'code-review' | 'qa' | 'deploy' | 'external-blocker' | 'other';
+      seconds: number;
+      ratio: number;  // of gateSeconds, or 0 when gateSeconds is 0
+    }>;
+    valueExcludingExternalBlocker: number | null;
+    unclassifiedStatuses: Array<{ statusName: string; seconds: number }>;
+  }
+  ```
+- Keep every existing field; only add new ones.
+- Zero-fill `gateBreakdown` so all five kinds appear on every successful result.
+
+### 3. Rewrite the flow-efficiency computation inside `computeFlow`
+
+**Tests first** (`src/metrics/flow.test.ts`, new file; pattern copied from `quality.test.ts:1-100`):
+- `all-active issue` — seed one resolved issue with changelog: `To Do → In Progress` at T1, resolved at T2. Config rule: `In Progress → active-work`. Expect `value = 1.0`, `gateSeconds = 0`, `gateBreakdown` all zero, `valueExcludingExternalBlocker = 1.0`, `unclassifiedStatuses = []`.
+- `all-gate issue` — seed resolved issue stuck in `Code Review` mapped to `gate/code-review`. Expect `value = 0.0`, `gateBreakdown[code-review].seconds > 0`, `gateBreakdown[code-review].ratio = 1`, others zero.
+- `mixed 3d active / 2d code-review / 1d QA` — expect `value = 0.5`, breakdown `{code-review: 0.667, qa: 0.333}`, other three kinds zero, `valueExcludingExternalBlocker = 0.5`.
+- `external-blocker isolation` — 1d active + 1d gate/external-blocker → headline `value = 0.5`, `valueExcludingExternalBlocker = 1.0`.
+- `backlog time excluded from denominator` — issue sits in `To Do` for 30 days then 1d `In Progress` resolved → `value = 1.0`, `activeSeconds = 1 day`.
+- `terminal time excluded from denominator` — issue reaches `Done` then gets reopened into `In Progress` then back to `Done` — terminal dwell between Done-reached and reopen does not count.
+- `no-config fallback to statusCategory` — empty `flow.columnRoles`. Issues with `statusCategoryKey='indeterminate'` contribute active-time. `reason` contains a hint string mentioning "statusCategory" and "configure".
+- `unclassified status surfaces in output` — one issue spends dwell in a status whose `statusCategoryKey` is null and which matches no rule. Resulting output lists that status name in `unclassifiedStatuses` with non-zero seconds. `reason` mentions it.
+- `re-run determinism` — invoke `computeFlow` twice with the same DB + config. Deep-equal outputs.
+- `gateBreakdown sums match gateSeconds` — across a multi-issue fixture, `sum(gateBreakdown[*].seconds) === gateSeconds`.
+- `existing fields preserved` — `value`, `prereqOk`, `reason` all present in every result case (null or non-null).
+
+**Implementation** (`src/metrics/flow.ts:44-196`):
+- Change signature: `computeFlow(db: Db, scope: MetricScope, cfg: Config): Promise<FlowResult>`.
+- Replace the hardcoded-null flow-efficiency branch (current lines 146-160) with the real computation:
+  1. Query `jiraIssueChangelog` rows for every issue that has `resolutiondate` in-window and belongs to `projectIds`; project `{ issueId, created, itemsJson }`.
+  2. Group rows by `issueId`. For each resolved issue, call `walkStatusHistory({ initialStatus, issueCreated, closeAt: resolutiondate, changelogRows })`. Initial status comes from the earliest transition's `fromString` (and `from` for id) or from the issue row's `statusName`/`statusId` as fallback.
+  3. For each segment, compute dwell seconds (`leftAt - enteredAt`; skip if `leftAt` is null or dwell is negative). Classify the segment's `statusName` via `classifyStatus`. Route:
+     - `active-work` → add to `activeSeconds`.
+     - `gate` → add to `gateSecondsByKind[kind ?? 'other']`.
+     - `backlog` / `terminal` → ignore.
+     - `unknown` → accumulate in an `unclassifiedByName` map.
+  4. Compute `gateSeconds = sum(gateSecondsByKind)`; `value = activeSeconds / (activeSeconds + gateSeconds)` (or `null` when both are zero).
+  5. Compute `valueExcludingExternalBlocker`: same formula with `gateSecondsByKind['external-blocker']` removed from the denominator.
+  6. Build `gateBreakdown` with all five kinds present; `ratio = seconds / gateSeconds` or 0 when `gateSeconds` is 0.
+  7. Build `unclassifiedStatuses` as a list sorted by seconds descending. Dedupe by `statusName`.
+  8. Compose `reason`:
+     - If `flow.columnRoles` was empty, prefix with *"falling back to Jira statusCategory (empty flow.columnRoles) — configure for meaningful gate breakdowns"*.
+     - If `unclassifiedStatuses.length > 0`, append *"N statuses unclassified — see unclassifiedStatuses; tune flow.columnRoles in your config"*.
+     - When both conditions are absent and computation succeeded, leave `reason` undefined.
+- Keep `prereqOk = true` when changelog data existed for at least one resolved issue; `false` otherwise (same rule as today).
+
+### 4. Thread `config` through `handlers.ts`
+
+**Tests first** (`src/query/handlers.test.ts`, extended):
+- `runFlow receives a config and forwards it to computeFlow` — spy on the computeFlow mock and confirm the third argument is the passed config.
+- Existing runFlow tests continue to pass.
+
+**Implementation** (`src/query/handlers.ts:84-96`):
+- Change `runFlow(db, scope)` to `runFlow(db, scope, cfg: Config)`.
+- Pass `cfg` to `computeFlow`.
+- Update the caller (the CLI `get flow_efficiency` route and the web API route) to pass the already-loaded `cfg` — the CLI route in `src/cli/query/commands/dispatch.ts` already has `cfg` in scope; just forward it.
+
+### 5. Update the registry snapshot if present
+
+**Tests first:**
+- `src/metrics/registry.test.ts` must continue to pass after the shape expansion.
+
+**Implementation:**
+- If a snapshot test captures the `flow_efficiency` result shape, update the snapshot and eyeball the diff — expect only additive fields. If it captures only the registry entry (ID, definition, unit, prereqs), no change.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/metrics/classifier.test.ts` — 10 tests covering rule matching, fallback, and the gateKind default.
+
+### Integration tests
+- [ ] `src/metrics/flow.test.ts` — 11 tests against a real SQLite tmpdir, covering every spec AC scenario (active-only, gate-only, mixed, external-blocker isolation, backlog exclusion, terminal exclusion, no-config fallback, unclassified-status surfacing, re-run determinism, breakdown-sum invariant, existing-fields preservation).
+
+### Snapshot / caller tests
+- [ ] `src/query/handlers.test.ts` — +1 test for the new signature forwarding.
+- [ ] `src/metrics/registry.test.ts` — snapshot updated if flow-efficiency shape is captured.
+
+### Acceptance tests
+- [ ] Every spec AC from #1 through #7 (partial for #7) has at least one integration test above.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `dev-metrics get flow_efficiency --json` against a DB containing at least one resolved-in-window issue with status transitions returns a non-`null` numeric `value`.
+2. The output contains a `gateBreakdown` array with exactly 5 entries (one per `gateKind`), each with a numeric `seconds` and a numeric `ratio`.
+3. `gateBreakdown[*].ratio` values sum to 1 whenever `gateSeconds > 0`, and all equal 0 when `gateSeconds = 0`.
+4. The output contains a `valueExcludingExternalBlocker` field that differs from `value` exactly when `gateBreakdown[external-blocker].seconds > 0`.
+5. Running against a DB whose config has an empty `flow.columnRoles` still yields a non-`null` `value` plus a `reason` string containing both the words "statusCategory" and "configure".
+6. Running against a DB that has a status with non-zero dwell whose classification misses yields a non-empty `unclassifiedStatuses` array plus a `reason` string that references "unclassified".
+7. Running `dev-metrics get flow_efficiency --json` twice in a row against an unchanged DB produces byte-identical output (after stable key ordering / whitespace normalisation).
+8. The `value | prereqOk | reason` fields are present in every response — both the successful and the `prereqOk = false` cases.
+9. `pnpm test -- flow classifier handlers registry` passes.
+10. `pnpm typecheck` passes.
+11. `pnpm lint` passes.
+12. All new/modified code has corresponding tests.
+13. The CHANGELOG entry for this plan has been added.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `CHANGELOG.md` | New entry under the upcoming release: *"feat(flow): `flow_efficiency` now returns a computed ratio plus a five-category gate breakdown and an internal-only companion; falls back to Jira statusCategory when unconfigured; surfaces unclassified statuses in output."* |
+
+Remaining docs (`metrics.md`, `configuration.md`, `anti-patterns.md`, `architecture.md`, `example.yaml`, `README.md`) are updated in plan 3 now that the feature is fully shipped and describable.
+
+---
+
+## Out of Scope (this plan)
+
+- Updating `docs/metrics.md`, `docs/configuration.md`, `docs/anti-patterns.md`, `docs/architecture.md`, `README.md` — plan 3.
+- Extending `dev-metrics.config.example.yaml` with the five-kind demonstration — plan 3.
+- Per-issue drill-through (out of scope for spec 006).
+- Business-hours adjustment (out of scope for spec 006).
+- Any UI change (out of scope for spec 006).
+- Adopting any upstream Jira-metrics library (rejected in spec 006 Open Source Decisions).
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 — non-null numeric value against DB with resolved-in-window issue + changelog (flow.test.ts: all-active)
+- [x] AC #2 — gateBreakdown always has 5 entries (flow.test.ts: five gateKind entries invariant)
+- [x] AC #3 — gateBreakdown ratios sum to 1 when gateSeconds > 0, all 0 when gateSeconds = 0 (flow.test.ts: all-active, all-gate)
+- [x] AC #4 — valueExcludingExternalBlocker differs from value when external-blocker dwell > 0 (flow.test.ts: external-blocker isolation)
+- [x] AC #5 — empty columnRoles yields non-null value + reason containing "statusCategory" and "configure" (flow.test.ts: no-config fallback)
+- [x] AC #6 — unclassifiedStatuses non-empty + reason references "unclassified" (flow.test.ts: unclassified statuses surface)
+- [x] AC #7 — re-running yields deep-equal output (flow.test.ts: determinism)
+- [x] AC #8 — value/prereqOk/reason present in both success and prereqOk=false cases (flow.test.ts: existing fields preserved)
+- [x] AC #9 — `pnpm test -- flow classifier handlers registry` passes
+- [x] AC #10 — `pnpm typecheck` passes
+- [ ] AC #11 — `pnpm lint` passes — **caveat**: plan-2 files are clean (0 errors, 0 warnings); pre-existing lint errors in unrelated files (jira.ts, quality.test.ts, sprints.ts/test.ts, time-in-status.ts, sync-linking integration tests) remain out of scope for this spec.
+- [x] AC #12 — all new/modified code has corresponding tests (23 new: 12 classifier + 11 flow integration)
+- [x] AC #13 — CHANGELOG entry added under "spec 006 plan 2 — classifier-and-compute"

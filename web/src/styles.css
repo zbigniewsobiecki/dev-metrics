@@ -1,0 +1,625 @@
+/*
+ * Global application styles.
+ *
+ * Every color derives from a semantic token in styles/tokens.css. Every font
+ * decision derives from styles/typography.css. Motion and reset come from
+ * their respective files. Component-level styles below only compose these
+ * tokens — no raw hex, no magic pixel literals beyond the spacing rhythm.
+ *
+ * Import order matters: tokens must load before anything that references
+ * them, and typography loads after tokens so font tokens resolve alongside
+ * color tokens in the cascade.
+ */
+
+@import './styles/reset.css';
+@import './styles/tokens.css';
+@import './styles/typography.css';
+@import './styles/motion.css';
+@import './styles/layout.css';
+@import './styles/controls.css';
+@import './styles/charts.css';
+@import './styles/skeleton.css';
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  background: var(--color-surface);
+  color: var(--color-text);
+  min-height: 100vh;
+}
+
+a {
+  color: var(--color-brand);
+}
+a:hover {
+  text-decoration: underline;
+}
+code {
+  font-size: 0.9em;
+  color: var(--color-text-muted);
+}
+
+.app {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 0 24px 48px;
+}
+
+.app-header {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--color-border);
+  margin-bottom: 16px;
+}
+
+.theme-toggle {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-raised);
+  color: var(--color-text-muted);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color var(--motion-duration-fast) var(--motion-ease-out),
+    background var(--motion-duration-fast) var(--motion-ease-out),
+    border-color var(--motion-duration-fast) var(--motion-ease-out);
+}
+.theme-toggle:hover {
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+}
+
+.nav {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.nav a {
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--color-text);
+}
+.nav a.active {
+  background: var(--color-surface-raised);
+  color: var(--color-brand);
+}
+
+/*
+ * FilterBar — now lives inside the app-header as a flex row; no raised-card
+ * background / padding / margin. It is the main content of the header and
+ * grows to push ThemeToggle to the right.
+ */
+.filter-bar {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+}
+.filter-bar label {
+  display: flex;
+  flex-direction: column;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+  gap: 4px;
+}
+
+.page h2 {
+  margin-top: 0;
+}
+.page .subtle {
+  color: var(--color-text-muted);
+}
+
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+  margin: 16px 0;
+}
+
+.metric-card {
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+/*
+ * Small-N accent strip — colours the left edge of the card by severity so
+ * honesty is impossible to miss at the chrome level, not just a badge glyph.
+ */
+.metric-card[data-severity]::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--accent-color);
+}
+.metric-card[data-severity='bad']::before {
+  --accent-color: var(--color-bad);
+}
+.metric-card[data-severity='warn']::before {
+  --accent-color: var(--color-warn);
+}
+.metric-card[data-severity='good']::before {
+  --accent-color: var(--color-good);
+}
+.metric-card h3 {
+  margin: 0 0 8px;
+  font-size: var(--font-size-md);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-muted);
+}
+.metric-card .meta-tags {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.metric-card .tag {
+  font-size: var(--font-size-xs);
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+}
+.metric-card .tag.chaoss {
+  color: var(--color-good);
+}
+.metric-card .tag.proxy {
+  color: var(--color-warn);
+}
+.metric-card .tag.n {
+  color: var(--color-text-muted);
+}
+.metric-card .tag.formula-tooltip {
+  font-family: var(--font-mono);
+  font-style: italic;
+  cursor: help;
+  color: var(--color-text-muted);
+}
+.metric-card .tag.formula-tooltip:hover,
+.metric-card .tag.formula-tooltip:focus-visible {
+  color: var(--color-text);
+  border-color: var(--color-text-muted);
+  outline: none;
+}
+.metric-card .definition {
+  margin-top: 12px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.big-number {
+  font-size: var(--font-size-hero);
+  font-weight: var(--font-weight-bold);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-brand);
+}
+
+.hero-number {
+  font-size: var(--font-size-hero);
+  font-weight: var(--font-weight-bold);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-brand);
+  line-height: 1.05;
+  margin-top: 4px;
+}
+.hero-unit {
+  font-size: var(--font-size-md);
+  color: var(--color-text);
+  margin-top: 2px;
+}
+.hero-sub {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+  margin-top: 10px;
+}
+.hero-hint {
+  margin-top: 6px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text);
+  font-style: italic;
+}
+
+.prereq-warning {
+  background: var(--color-warn-surface);
+  border: 1px solid var(--color-warn);
+  color: var(--color-warn);
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: var(--font-size-md);
+}
+
+.prereq-warning--strong {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 12px;
+  padding: 14px;
+  align-items: start;
+}
+
+.prereq-warning__icon {
+  color: var(--color-warn);
+  display: flex;
+  align-items: center;
+}
+
+.prereq-warning__body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.prereq-warning__headline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text);
+  font-size: var(--font-size-md);
+}
+
+.prereq-warning__source {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  background: var(--color-surface-raised);
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--color-border);
+}
+
+.prereq-warning__reason {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-normal);
+}
+
+.prereq-warning__docs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--color-warn);
+  font-size: var(--font-size-sm);
+  margin-top: 2px;
+}
+.prereq-warning__docs:hover {
+  text-decoration: underline;
+}
+
+/*
+ * NBadge severity pills — colour-coded chips, tokens drive fill + border.
+ */
+.n-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--font-size-xs);
+  border: 1px solid transparent;
+  text-decoration: none;
+  line-height: 1.4;
+}
+.n-badge-red {
+  background: var(--color-bad-surface);
+  border-color: var(--color-bad);
+  color: var(--color-bad);
+}
+.n-badge-amber {
+  background: var(--color-warn-surface);
+  border-color: var(--color-warn);
+  color: var(--color-warn);
+}
+.n-badge-green {
+  background: var(--color-brand-subtle);
+  border-color: var(--color-good);
+  color: var(--color-good);
+}
+
+/*
+ * SpaceBadge — grouped chip, one letter per dimension, mono face.
+ */
+.space-badges {
+  display: inline-flex;
+  gap: 2px;
+  padding: 1px 4px;
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+}
+.space-badge {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-muted);
+  text-decoration: none;
+  padding: 0 2px;
+  cursor: help;
+}
+
+/*
+ * EmptyState card chrome — shares surface tokens with MetricCard so it
+ * visually belongs to the card grid.
+ */
+.empty-state--card {
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  color: var(--color-text);
+}
+
+.empty-state-icon {
+  color: var(--color-text-subtle);
+}
+
+.empty-state-headline {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text);
+}
+
+.empty-state-reason {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-md);
+  max-width: 480px;
+  line-height: var(--line-height-normal);
+}
+
+.empty-state-docs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--color-brand);
+  font-size: var(--font-size-sm);
+}
+.empty-state-docs:hover {
+  text-decoration: underline;
+}
+
+.empty-state-cta {
+  background: var(--color-brand);
+  color: var(--color-surface);
+  border: 1px solid var(--color-brand);
+  border-radius: 6px;
+  padding: 6px 14px;
+  cursor: pointer;
+  font-size: var(--font-size-md);
+}
+
+/*
+ * ErrorCard — on-brand error surface.
+ */
+.error-card {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 12px;
+  background: var(--color-bad-surface);
+  border: 1px solid var(--color-bad);
+  border-radius: 8px;
+  padding: 14px;
+  color: var(--color-text);
+}
+.error-card__icon {
+  color: var(--color-bad);
+  display: flex;
+  align-items: flex-start;
+}
+.error-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.error-card__title {
+  margin: 0;
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-bad);
+}
+.error-card__message {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+  word-break: break-word;
+}
+.error-card__retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: var(--font-size-sm);
+  margin-top: 2px;
+  align-self: flex-start;
+}
+.error-card__retry:hover {
+  background: var(--color-surface-raised);
+  border-color: var(--color-border-strong);
+}
+
+/*
+ * Footer voice — the anti-leaderboard declaration is mono-treated and
+ * quietly deliberate. First-class design element, not afterthought.
+ */
+.app-footer__stance {
+  display: inline-block;
+  color: var(--color-text-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  letter-spacing: 0.02em;
+}
+.app-footer__stance:hover {
+  color: var(--color-text-muted);
+}
+
+.distribution-bar .pct-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+.distribution-bar .pct-grid > div {
+  background: var(--color-surface-sunken);
+  padding: 8px;
+  border-radius: 6px;
+  text-align: center;
+}
+.distribution-bar .label {
+  display: block;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+}
+.distribution-bar .value {
+  display: block;
+  font-weight: var(--font-weight-bold);
+  font-size: var(--font-size-lg);
+}
+.distribution-bar .range {
+  margin-top: 8px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  text-align: center;
+}
+
+.operational-triage-banner {
+  background: var(--color-warn-surface);
+  border: 1px solid var(--color-warn);
+  color: var(--color-warn);
+  padding: 12px;
+  border-radius: 6px;
+  margin-bottom: 16px;
+}
+
+.chart-wrap {
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 16px;
+  margin: 16px 0;
+}
+.chart-wrap h3 {
+  margin: 0 0 12px;
+  font-size: var(--font-size-md);
+  color: var(--color-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.table th,
+.table td {
+  text-align: left;
+  padding: 8px;
+  border-bottom: 1px solid var(--color-border);
+  font-size: var(--font-size-md);
+}
+.table th {
+  color: var(--color-text-muted);
+  text-transform: uppercase;
+  font-size: var(--font-size-xs);
+  letter-spacing: 0.04em;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin: 16px 0;
+}
+.tabs button {
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  color: var(--color-text);
+  padding: 6px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: var(--font-size-md);
+}
+.tabs button.active {
+  background: var(--color-brand);
+  color: var(--color-surface);
+  border-color: var(--color-brand);
+}
+
+.full-page {
+  min-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: 32px;
+}
+.not-synced pre {
+  background: var(--color-surface-raised);
+  padding: 16px;
+  border-radius: 8px;
+}
+
+.app-footer {
+  text-align: center;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  margin-top: 48px;
+  padding-top: 24px;
+  border-top: 1px solid var(--color-border);
+}
+
+.event-label {
+  background: var(--color-surface-sunken);
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  margin-right: 6px;
+}
+.changelog-item {
+  display: inline-block;
+  margin-right: 12px;
+  font-size: var(--font-size-sm);
+}
+.little-law .good {
+  color: var(--color-good);
+}
+.little-law .warn {
+  color: var(--color-warn);
+}
+.error {
+  color: var(--color-bad);
+  padding: 16px;
+  background: var(--color-bad-surface);
+  border: 1px solid var(--color-bad);
+  border-radius: 6px;
+}

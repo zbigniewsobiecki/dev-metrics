@@ -1,0 +1,276 @@
+---
+id: 005
+slug: jira-github-stitching
+plan: 1
+plan_slug: foundation
+level: plan
+parent_spec: docs/specs/005-jira-github-stitching.md
+depends_on: []
+status: done
+---
+
+# 005/1: Foundation — junction tables + pure extractor library
+
+> Part 1 of 3 in the 005-jira-github-stitching plan. See [parent spec](../../specs/005-jira-github-stitching.md).
+
+## Summary
+
+This plan lands the foundational data shape and extraction logic. Nothing in the running system consumes either yet — plan 2 wires both into the sync path and CLI. The value shipped here is **reviewable-in-isolation correctness** of the two pieces that carry all the false-positive risk:
+
+1. A schema migration adding two junction tables, `jira_issue_pr_links` and `jira_issue_commit_links`, each with explicit `source`, `confidence`, and `context_snippet` columns. Soft-FK on `issue_key` (text). Indexed for both lookup directions.
+2. A pure-function extractor library that takes a Jira-project allowlist plus a signal source (branch ref / title / body / commit message) and returns a deterministic set of `(issue_key, source, confidence, context_snippet)` candidates — plus a structured rejection log for debug surfaces.
+
+The extractor is the quality moat of the entire spec. Every hazard the spec calls out — code-fence/URL exclusion, allowlist rejection, case-as-confidence, word boundaries, multi-key matches, primary heuristic — lives in this plan's test cases. Plan 2 only wires the extractor; plan 3 only adds a corroborating source. If this plan's tests are right, the rest is plumbing.
+
+**Components delivered:**
+- `src/db/schema/jira.ts` — adds `jiraIssuePrLinks` and `jiraIssueCommitLinks` table definitions.
+- `src/db/migrations/{N}_add_jira_github_links.sql` — generated drizzle migration (name via `pnpm drizzle-kit generate`).
+- `src/stitching/extract.ts` — core extractor function, pure, no I/O.
+- `src/stitching/extract.test.ts` — extractor unit tests (~35 cases).
+- `src/stitching/strip-context.ts` — code-fence / URL / inline-code stripper.
+- `src/stitching/strip-context.test.ts` — stripper unit tests.
+- `src/stitching/primary-heuristic.ts` — deterministic primary-key selector.
+- `src/stitching/primary-heuristic.test.ts` — primary-heuristic tests.
+- `src/stitching/types.ts` — shared extractor types (`ExtractedLink`, `RejectedMatch`, `LinkConfidence`, `LinkSource`).
+
+**Deferred to later plans in this spec:**
+- Hooking the extractor into GitHub sync (plan 2).
+- Writing to the junction tables during sync (plan 2).
+- CLI surfaces (`links` command, drill-through updates, `maintenance relink`, project-cleanup, stats) (plan 2).
+- Dev-status API corroborator source (plan 3).
+
+---
+
+## Spec ACs satisfied by this plan
+
+- **AC #2** — No link for allowlist-miss tokens (`UTF-8`, `HTTP-2`, `RFC-2119`, `CVE-*`, version strings) — **full** (extractor refuses to emit a candidate).
+- **AC #3** — No link from code fences / inline code / URL substrings — **full** (strip-context pre-pass).
+- **AC #4** — Case → confidence (uppercase = higher tier than mixed/lower) — **full** (extractor returns tiered confidence).
+- **AC #1** — Valid keys in signal sources produce links — **partial** (extractor produces candidates; plan 2 persists them).
+- **AC #5** — Multi-key many-to-many — **partial** (extractor returns every matched key; plan 2 persists).
+- **AC #6** — Primary heuristic deterministic — **partial** (heuristic function here; plan 2 stores the chosen primary).
+- **AC #13** — Debug rejection diagnostics — **partial** (extractor returns structured `RejectedMatch[]`; plan 2 surfaces via CLI).
+
+---
+
+## Depends On
+
+Nothing. This plan is Layer 0. It can be built, tested, reviewed, and merged before any of its consumers exist.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Schema: junction tables
+
+**Tests first** (`src/db/schema.test.ts` — extend existing):
+
+- `jiraIssuePrLinks has expected columns and PK` — migration round-trips; columns: `issueKey` text NOT NULL, `prId` integer NOT NULL (FK → `gh_pull_requests.id` ON DELETE cascade), `source` text NOT NULL, `confidence` text NOT NULL, `contextSnippet` text, `extractedAt` text NOT NULL; PK `(issue_key, pr_id, source)`.
+- `jiraIssueCommitLinks has expected columns and PK` — columns: `issueKey` text NOT NULL, `commitSha` text NOT NULL (FK → `gh_commits.sha` ON DELETE cascade), `source` text NOT NULL, `confidence` text NOT NULL, `contextSnippet` text, `extractedAt` text NOT NULL; PK `(issue_key, commit_sha, source)`.
+- `primary issue flag on PR links` — a separate boolean `isPrimary` column on `jiraIssuePrLinks`; at most one row per PR may have `isPrimary=1`. Enforced at write-time by plan 2's ingest, not by a DB CHECK (SQLite won't enforce across rows cheaply). Migration test asserts column exists and defaults to 0.
+- `lookup indexes` — asserts indexes exist: `jira_issue_pr_links_issue_idx` on `(issue_key)`, `jira_issue_pr_links_pr_idx` on `(pr_id)`, same shape for the commit-link table.
+
+**Implementation** (`src/db/schema/jira.ts`):
+
+- Add `jiraIssuePrLinks` and `jiraIssueCommitLinks` drizzle table definitions following the existing style in the file. Column order: keys first, then `source`, `confidence`, `isPrimary` (prLinks only), `contextSnippet`, `extractedAt`.
+- Add primary-key composites via `primaryKey({ columns: [...] })`.
+- Add FKs via `.references(() => ghPullRequests.id, { onDelete: 'cascade' })` and `... ghCommits.sha`.
+- Add indexes inline via the `(table) => ({ ... })` second arg.
+
+**Migration** (`src/db/migrations/…`): generate via `pnpm drizzle-kit generate --name add_jira_github_links`. Commit the generated SQL file unedited.
+
+### 2. Shared extractor types
+
+**Implementation** (`src/stitching/types.ts`):
+
+- Export `LinkSource` union: `'branch' | 'title' | 'body' | 'commit_msg' | 'commit_footer' | 'dev_status_api'`. The last one is reserved for plan 3.
+- Export `LinkConfidence` union: `'strong' | 'medium' | 'weak'`.
+- Export `ExtractedLink`: `{ issueKey: string; source: LinkSource; confidence: LinkConfidence; contextSnippet: string }`.
+- Export `RejectedMatch`: `{ rawToken: string; reason: 'not_in_allowlist' | 'inside_code_block' | 'inside_url' | 'below_min_confidence' | 'word_boundary'; source: LinkSource; contextSnippet: string }`.
+- Export `ExtractorResult`: `{ links: ExtractedLink[]; rejected: RejectedMatch[] }`.
+- Export `ExtractorInput`: `{ source: LinkSource; text: string; allowlist: ReadonlySet<string> }`.
+
+No tests — pure type declarations.
+
+### 3. Context-strip pre-pass
+
+**Tests first** (`src/stitching/strip-context.test.ts`):
+
+- `strips triple-backtick code fences` — input `"foo ACME-1\n\`\`\`\nACME-2 in code\n\`\`\`\nACME-3"`, expect the fenced span replaced with whitespace of equal length so character offsets are preserved, leaving only `ACME-1` and `ACME-3` visible to the matcher.
+- `strips inline backtick code` — `"see `` `ACME-99` `` in the snippet, also ACME-42"`, inline span blanked, `ACME-42` preserved.
+- `strips URLs` — `"Fixes https://x/ACME-7 and refs ACME-8"`, URL span blanked, `ACME-8` preserved. Matches `https?://` and bare `www.`.
+- `preserves character offsets` — blanking with spaces (not deletion) so that an original `contextSnippet` slice using pre-strip offsets still points at the right surrounding text.
+- `handles unbalanced fences gracefully` — a lone triple-backtick without close doesn't nuke the rest of the body; treated as a literal backtick run.
+- `case insensitive fence detection` — triple-backtick variants only; no language tags confuse the stripper.
+- `empty input` — returns empty string, does not throw.
+
+**Implementation** (`src/stitching/strip-context.ts`):
+
+- Exported function `stripContext(text: string): string`.
+- Replace regions matched by (in order): triple-backtick code fences (`/```[\s\S]*?```/g`, lazy), inline backticks (`/`[^`\n]*`/g`), URLs (`/\bhttps?:\/\/\S+/g` and `/\bwww\.\S+/g`).
+- "Replace" means substitute equal-length whitespace so byte offsets stay stable. Use a regex `.replace(re, (m) => ' '.repeat(m.length))` per pattern, sequentially.
+- Unbalanced fence: if no closing ``` exists, leave the opening three backticks alone (no match, so no replacement).
+
+### 4. Core extractor
+
+**Tests first** (`src/stitching/extract.test.ts`):
+
+Allowlist:
+- `allowlist match produces link` — input `"feat(ACME-123): x"`, allowlist `{ACME}`, expect one `ExtractedLink` with `issueKey='ACME-123'`.
+- `allowlist miss rejects match` — input `"UTF-8 encoding"`, allowlist `{ACME}`, expect `links=[]` and one `RejectedMatch` with `reason='not_in_allowlist'`, `rawToken='UTF-8'`.
+- `rejects RFC-2119 / ISO-8601 / CVE-style tokens` — single parameterised test covering `RFC-2119`, `ISO-8601`, `CVE-2023-1234`, `HTTP-2`, `node-20`, `postgres-14`; each appears in `rejected`, none in `links`.
+- `allows multiple configured projects` — allowlist `{ACME, ABC}`, input `"ref ACME-1 and ABC-99"`, expect two links.
+- `empty allowlist produces zero links, N rejections` — input with many key-shaped tokens, every one rejected with `not_in_allowlist`.
+
+Case handling:
+- `uppercase match → strong confidence` — `"ACME-1"` in branch source → `confidence='strong'`.
+- `lowercase match → weak confidence` — `"acme-1"` in branch source → `confidence='weak'` (one full tier down from the source's baseline).
+- `mixed case → medium confidence` — `"Acme-1"` in title source → `confidence='medium'` (one tier down from title's baseline of `medium`).
+- `all-caps match normalized to uppercase in output` — `'acme-1'` input produces `issueKey='ACME-1'`.
+
+Source-tier baseline:
+- `branch source baseline strong` — `source='branch'`, uppercase match: `strong`.
+- `title source baseline medium` — `source='title'`, uppercase match: `medium`. Prefix/Smart-Commits-style occurrences at start of title → `strong` (position heuristic).
+- `body source baseline medium` — `source='body'`, uppercase match: `medium`.
+- `commit_footer baseline strong` — `source='commit_footer'` (trailer line matching `/^(Refs|Closes|Fixes|Jira|Issue)[-\s]*:\s*ACME-\d+\b/i`): `strong`.
+- `commit_msg baseline medium` — `source='commit_msg'` uppercase: `medium`; prefix occurrence at start of subject line → `strong`.
+
+Context exclusion:
+- `key inside code fence is rejected with reason='inside_code_block'` — body input containing a fenced `ACME-5` token, expect rejection not link.
+- `key inside URL is rejected with reason='inside_url'` — body input `"see https://x/ACME-5"`, rejection.
+- `key visible outside fence is linked normally` — mixed input where one occurrence is inside fence and one outside → exactly one link.
+
+Word boundaries:
+- `ACME-12345 not matched as ACME-1234` — input `"ACME-12345 is one token"`, single link for `ACME-12345`, no link for `ACME-1234`.
+- `SUPERACME-1 not matched as ACME-1` — allowlist `{ACME}`, input `"SUPERACME-1"` → rejected with `reason='word_boundary'`.
+- `ACME-123 followed by punctuation matches` — `"(ACME-123)"`, `"ACME-123,"`, `"ACME-123."`, all match.
+
+Multi-key:
+- `multiple keys same text produce multiple links` — `"ACME-1 and ACME-2"` → two links, in occurrence order.
+- `duplicate key in text produces single link at highest confidence seen` — `"ACME-1 ... acme-1"` → one link for `ACME-1` at `strong` (the uppercase occurrence wins the tier).
+
+Footer detection:
+- `trailer-style "Refs: ACME-1" in body → commit_footer source at strong` — body contains a trailer line after blank line; extractor when called with `source='body'` on a commit body detects trailer lines and re-tags them as `commit_footer` / `strong`. (The caller signals "this is a commit body" via an explicit option; PR-body input does not trigger footer detection since PR bodies don't have Git-trailer semantics.)
+- `"Refs: ACME-1" inline in prose is not a footer` — not at end, not after blank line → stays `body` / `medium`.
+
+Determinism:
+- `same input produces byte-identical output across runs` — run extractor twice on the same input, assert deep equality of both `links` and `rejected`.
+- `ordering is stable` — `links` sorted by first-occurrence offset; `rejected` likewise.
+
+Empty / defensive:
+- `empty text returns empty result, no throw`.
+- `null-like `undefined` text returns empty result`.
+
+**Implementation** (`src/stitching/extract.ts`):
+
+- Export `extract(input: ExtractorInput & { isCommitBody?: boolean }): ExtractorResult`.
+- Pre-pass: `stripContext(text)` → stripped view with preserved offsets.
+- Match on **stripped** view using `/\b([A-Z][A-Z0-9]+)-(\d+)\b/gi` (case-insensitive). The flanking `\b` plus a manual "what's to the immediate left" check rejects embedded tokens like `SUPERACME-1` (the left-flank must be non-alpha). For the right flank, the digit run must be followed by a non-digit.
+- For each match: check the original (un-stripped) input at the same offsets to extract `contextSnippet` (±30 chars clamped to text bounds). If stripped-view was blanked at the match offsets but original wasn't: this match was inside a stripped region → produce a `RejectedMatch` with `reason` derived from which stripper blanked it (track via a parallel origin-map produced by `stripContext`, or re-scan with each stripper individually for attribution).
+- Normalize `issueKey = \`${prefix.toUpperCase()}-${num}\``.
+- Allowlist check: `allowlist.has(prefix.toUpperCase())` → reject otherwise with `reason='not_in_allowlist'`.
+- Compute confidence tier:
+  - Source baseline: `branch → strong`, `title → medium`, `body → medium`, `commit_msg → medium`, `commit_footer → strong`, `dev_status_api → strong`.
+  - Position bump: if match is at start of string (or start of subject line for `commit_msg`), bump one tier up (capped at `strong`).
+  - Case demotion: if the original matched substring is not all-caps (we matched case-insensitively), demote one tier (floor at `weak`).
+  - Final tier is `max(weak, min(strong, baseline + bumps))` — resolved to enum.
+- Commit-body footer detection (when `isCommitBody=true`): scan lines from the end; a line matching `/^(Refs|Closes|Fixes|Jira|Issue)[-\s]*:\s*[A-Z][A-Z0-9]+-\d+\b/i` preceded by a blank line is a trailer. For keys inside trailer lines, re-tag the `source` from `body` → `commit_footer` and set baseline `strong`.
+- Dedup: same `(issueKey, source)` pair collapses to one link; keep the highest-confidence tier seen; keep the earliest `contextSnippet`.
+- Sort `links` by first-occurrence offset; sort `rejected` likewise.
+- Return `ExtractorResult`.
+
+### 5. Primary-issue heuristic
+
+**Tests first** (`src/stitching/primary-heuristic.test.ts`):
+
+- `branch key wins over title key` — links: `[{issueKey:'A-1',source:'branch'},{issueKey:'A-2',source:'title'}]` → primary `A-1`.
+- `title key wins over body key` — `[{source:'title',...A-1},{source:'body',...A-2}]` → primary `A-1`.
+- `body key wins when no branch/title` — `[{source:'body',...A-9}]` → primary `A-9`.
+- `most-frequent commit-message key wins when only commit sources` — 2 links for `A-1` from `commit_msg`, 1 for `A-2` from `commit_msg` → primary `A-1`.
+- `tie-break: numeric-aware ascending on the key` — when source-rank and count are tied, split key on `-`, compare prefix lexicographically ascending, then numeric suffix ascending. Test: exact tie between `A-9` and `A-10` both from `branch` → primary is `A-9` (9 < 10). This is the single, deterministic tie-break rule. Naïve string-lexicographic (which would pick `A-10` because `'1' < '9'`) is explicitly rejected.
+- `empty links → undefined`.
+- `deterministic across shuffled input order` — same link set in two different orders → same primary.
+
+**Implementation** (`src/stitching/primary-heuristic.ts`):
+
+- Export `pickPrimary(links: ReadonlyArray<ExtractedLink>): string | undefined`.
+- Rank sources: branch=0, title=1, body=2, commit_footer=3, commit_msg=4 (lower wins).
+- Group links by `issueKey`; for each key compute: `minSourceRank`, `count`.
+- Sort: ascending `minSourceRank`, descending `count` (for commit-only cases), then numeric-aware ascending on key.
+- Return the winning `issueKey` or `undefined` if the input is empty.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/stitching/strip-context.test.ts` — ~7 cases covering fences, inline, URLs, offsets, unbalanced, empty.
+- [ ] `src/stitching/extract.test.ts` — ~35 cases covering allowlist, case, source tiers, context exclusion, word boundaries, multi-key, footer detection, determinism, defensive inputs.
+- [ ] `src/stitching/primary-heuristic.test.ts` — ~7 cases covering each priority level, tie-breaking, empty input.
+- [ ] `src/db/schema.test.ts` — extend existing with 4 cases asserting the new tables' shape + indexes + PK.
+
+### Integration tests
+- None in this plan. The extractor is pure. Ingest-level integration tests land in plan 2.
+
+### Acceptance tests
+- [ ] AC #2 — parameterised extractor test covering every decoy token from the spec's false-positive corpus.
+- [ ] AC #3 — extractor test rejecting keys inside fences / inline code / URLs.
+- [ ] AC #4 — extractor test pairs (uppercase / lowercase / mixed) with asserted confidence tiers.
+- [ ] AC #6 (heuristic half) — primary-heuristic test covering branch > title > body > commit-freq.
+- [ ] AC #13 (extractor half) — extractor test asserting structured `RejectedMatch[]` for each rejection category.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. Running `pnpm drizzle-kit generate` produces a single new SQL file adding `jira_issue_pr_links` and `jira_issue_commit_links` with the columns, PKs, FKs, and indexes specified above; no other tables are modified.
+2. Running `pnpm vitest run src/db/schema.test.ts` passes including the new shape assertions.
+3. Running `pnpm vitest run src/stitching/` passes with zero failing tests and covers every bullet in the Test Plan above.
+4. The extractor refuses to produce a link for any of the documented decoy tokens (`UTF-8`, `HTTP-2`, `RFC-2119`, `CVE-2023-1234`, `ISO-8601`, `node-20`, `postgres-14`).
+5. The extractor's output is byte-identical across repeated invocations on the same input (determinism guard).
+6. Running the extractor on a PR-body fixture with a key inside a triple-backtick fence, a key inside a URL, and a key in free prose returns exactly one link (the free-prose one) and two `RejectedMatch` rows with the expected reasons.
+7. All new/modified code has corresponding tests.
+8. `pnpm tsc --noEmit` passes.
+9. `pnpm vitest run` passes (full suite, no regressions).
+10. `pnpm biome check` passes on the new files.
+11. All documentation listed in this plan's Documentation Impact has been updated.
+
+**Partial-state criterion:** the two new junction tables exist and are empty. No code reads or writes them yet. Running `sqlite3 dev-metrics.db "SELECT COUNT(*) FROM jira_issue_pr_links"` returns `0`. This is acceptable and expected — plan 2 populates them.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/architecture.md` | Extend the data-flow diagram with a "Link extraction" box fed by the ingest layer, writing into two new tables. One-paragraph description of the schema shape and the allowlist-driven extractor. |
+| `CHANGELOG.md` | Entry under a new "Unreleased" section: "plan 005/1 (foundation): added `jira_issue_pr_links` and `jira_issue_commit_links` schema + pure extractor library (dormant — wired in plan 005/2)". |
+
+---
+
+## Out of Scope (this plan)
+
+- Hooking the extractor into GitHub sync — **plan 2**.
+- Writing rows into either junction table at runtime — **plan 2**.
+- CLI surfaces (`dev-metrics links`, drill-through updates, `maintenance relink`, project-cleanup, stats) — **plan 2**.
+- Opt-in Atlassian dev-status API corroborator — **plan 3**.
+- Web UI consumption of links — out of scope for the whole spec (future spec).
+- Metric rewiring (DORA / PR-cycle / flow) to consume links — out of scope for the whole spec.
+- Non-Jira tracker extraction (Linear / Shortcut / GitHub-Issues) — out of scope for the whole spec.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 — drizzle-kit generates the expected migration
+- [x] AC #2 — schema tests pass
+- [x] AC #3 — stitching tests pass
+- [x] AC #4 — decoy-token corpus rejected
+- [x] AC #5 — extractor determinism verified
+- [x] AC #6 — context-exclusion regression pinned
+- [x] AC #7 — tests exist for every new/modified unit
+- [x] AC #8 — typecheck clean
+- [x] AC #9 — full test suite green
+- [x] AC #10 — lint clean
+- [x] AC #11 — docs updated

@@ -1,0 +1,260 @@
+---
+id: 003
+slug: frontend-visual-excellence
+level: spec
+title: Frontend visual excellence — editorial-grade UI, cohesive chart system, light + dark themes
+created: 2026-04-18
+status: done
+---
+
+# 003: Frontend visual excellence — editorial-grade UI, cohesive chart system, light + dark themes
+
+## Problem & Motivation
+
+Specs 001 and 002 shipped a complete, honesty-first metrics platform: DORA, PR Cycle, Flow, Review Health, Quality, Outliers, Bottlenecks, Hotspots, Pipelines, Sprints — each with SPACE badges, n-badges, boxplots, trend sparklines, drill-through links, scope-summary, empty states, and prerequisite warnings. The **data shape** is right. The **discipline** is right. The **visual layer is not**.
+
+Today the web app ships with 9 raw CSS variables, a system-font stack, dark-only theming, and default Recharts styling (hard-coded `#4c8cff` strokes, no gradients, no custom tooltips, no animation control, no cross-chart cohesion). The `FilterBar` uses browser-default text inputs with comma-separated repo lists that leak the underlying data model. Navigation is an 11-item horizontal anchor bar that wraps on laptop widths. There is no light theme, no motion system, no typography discipline, no skeleton loading, no focus-ring system. Chart A on page X looks subtly different from chart B on page Y — not a single cohesive product.
+
+Meanwhile the peer set is already editorial. **[getdx.com](https://getdx.com)** — the commercial developer-intelligence peer — ships a restrained, whitespace-heavy, light-first aesthetic that signals "trusted measurement" at a glance. **[Apache DevLake](https://devlake.apache.org)** — the open-source peer — ships Grafana: generic, dense, gauge-heavy, zero stance on prerequisites, percentile honesty, sample size, or empty states. Grafana is the counter-reference: we must look nothing like it. The visual voice of the product should match the rigor of the numbers underneath.
+
+This spec is a comprehensive visual and interaction polish pass. No new metrics, no new data, no new routes. Purely: design tokens (OKLCH-based), typography (Inter + JetBrains Mono), a chart primitive layer (thin Recharts wrappers), a redesigned FilterBar and navigation, light + dark themes, a motion system, skeleton loading, focus-ring system, and a redesigned scope-summary. Every anti-pattern guardrail (no leaderboards, no lone means, sample-size honesty, prereq warnings) stays intact and becomes **more** visually prominent, not less.
+
+---
+
+## Goals
+
+1. The application feels editorial, calm, and confident — a "trusted measurement" product, not generic dashboard chrome.
+2. Visual hierarchy makes the most important number on any page impossible to miss; prereq warnings, small-N badges, and proxy badges are the most visible chrome on a card, not the faintest.
+3. Charts are cohesive across every page — a screenshot of one chart looks like it belongs to the same product as a screenshot of any other.
+4. Light and dark themes are both first-class from day one; operator choice persists; `prefers-color-scheme` is the first-visit default.
+5. Typography is disciplined: one sans-serif family, one monospace family, a 5-step size scale, three weights, tabular numerics on metrics.
+6. Loading, empty, and error states are thoughtful — no bare "Loading…" strings anywhere in the app.
+7. Motion is subtle and purposeful: 150–250ms transitions, chart reveal once on mount, `prefers-reduced-motion` honored throughout.
+8. Every interactive element is keyboard-reachable with a visible focus ring meeting WCAG AA contrast.
+9. The FilterBar, navigation, and scope-summary feel designed — not browser-default.
+10. Filter scope is URL-durable: reload preserves scope; any URL pointing at the app encodes the current scope.
+11. Performance: the ≤1s page-load budget from spec 002 stays — no regression.
+12. Anti-pattern stance is visually reinforced: the "No engineer leaderboards. No lone means." line becomes a first-class piece of the design voice; n-badges, prereq warnings, and SPACE dimensions carry genuine visual weight.
+
+---
+
+## Non-goals
+
+- **New metrics, new routes, new metric data.** This spec is purely a visual and interaction polish pass. No ingestion changes, no data-layer changes. One narrow exception: the FilterBar multi-select popovers (AC #8) require a single small read-only UI-scope enumeration endpoint in the existing `/api/boards` style — permitted as UI plumbing, not metric data. See Constraints.
+- **Per-engineer dashboards, Personal / IC views, leaderboards, or any form of individual-comparison UI.** Forbidden by `docs/anti-patterns.md`. getdx.com ships a Personal dashboard; we inherit their visual voice but reject that IA surface outright.
+- **Command palette (⌘K).** Attractive but out of scope; the 11-route sidebar redesign covers navigation ergonomics.
+- **Saved filter presets / bookmarks.** Out of scope; URL-durable scope handles the share-a-view case.
+- **Slack integration, alerts, notifications, scheduled reports, export-to-PDF.** Out of scope.
+- **Multi-tenant, SSO, auth.** Platform stays local-first.
+- **Mobile-first layouts.** Tablet and desktop prioritized; mobile functional but not optimized.
+- **Internationalization.** English-only.
+- **Replacing Recharts.** We wrap and theme; we do not migrate charting libraries.
+- **A user-facing theme editor.** Light + dark are curated; per-user customization is noise.
+- **Animation on numbers (odometer counters, staggered reveals, hover bounces, number morphing).** Data viz should be still by default; motion is reserved for state change.
+- **Large illustration/hero assets.** Empty states get small functional icons only.
+- **Migrating the CSS layer to Tailwind (or any utility-first framework).** The current hand-rolled CSS plus a disciplined token system is sufficient.
+
+---
+
+## Constraints
+
+- **Anti-pattern compliance.** Every visual decision is reviewed against `docs/anti-patterns.md` before landing. No ranking UI, no per-engineer comparison, no individual-data-alongside-team-data surface, no lone-mean rendering. The visual prominence of n-badges and prereq warnings **increases** — honesty is not buried in the visual hierarchy.
+- **No new heavyweight dependencies.** Narrow adoption of Radix UI primitives (tooltip, dropdown, dialog, popover only). Self-hosted Inter + JetBrains Mono web fonts. Everything else is CSS and hand-rolled.
+- **Recharts stays the chart engine.** A thin wrapper layer tunes defaults, tokens, tooltips, axes, gridlines, legends, and animations across every chart. No migration to Visx, Nivo, ECharts, or any other library.
+- **Performance.** First Contentful Paint ≤ 1s on the operator's local DB at current scale (≤10 repos × 1 year, ≤5 Jira projects × 1 year). Theme initialization must not cause FOUC or layout shift. Font loading uses `font-display: swap`.
+- **Accessibility.** WCAG AA contrast in both themes for all text, icons, focus rings, and chart elements. `prefers-reduced-motion` disables all non-essential animation. Every interactive element is keyboard-reachable with a visible focus ring. Tab order is logical (header → filters → nav → main → footer).
+- **Browser support.** Evergreen Chromium, Firefox, Safari. OKLCH, CSS custom properties, CSS Grid, CSS `:has()` are all within baseline.
+- **Backwards compatibility.** Every existing API endpoint stays stable. Every existing route stays reachable. No breaking URL changes.
+- **UI-scope enumeration endpoints permitted narrowly.** The FilterBar multi-select popovers (AC #8) need to enumerate the known repos and Jira projects in the ingested dataset. One small read-only endpoint in the existing `/api/boards` / `/api/user-mapping` style is permitted, scoped to UI plumbing. Anything beyond this — new metric endpoints, new ingestion, new data-layer work — stays out of scope.
+- **Single-release landing.** The refresh ships as one coherent release. No feature flag, no progressive migration — a half-themed app is worse than either version alone.
+
+---
+
+## User stories / Requirements
+
+### Theme
+- As an operator, on first visit the app honors my OS `prefers-color-scheme` setting.
+- I can toggle between light and dark from a persistent control in the header; my choice persists across sessions.
+- Both themes are equally polished — dark is not a "dim filter" over light.
+
+### Typography
+- Numbers are rendered with tabular (monospaced) numerics so vertical columns of figures align.
+- Every code-like string (metric IDs, formulas, SHAs, durations) renders in the monospace family.
+- Body text, headings, metric labels, and button text render in the sans family with weight-based hierarchy.
+
+### Color
+- Every rendered element derives its color from semantic tokens (`--color-surface`, `--color-text`, `--color-brand`, `--color-good`, `--color-warn`, `--color-bad`, `--chart-1` through `--chart-6`). No page hard-codes a hex value.
+- The chart palette is perceptually uniform (tokens defined in OKLCH); no two adjacent chart colors blur together for viewers with deuteranopia or protanopia.
+
+### Chart cohesion
+- Every chart uses the shared palette, gridline style, axis style, tooltip style, and legend style. A side-by-side screenshot of any two charts in the app looks like the same product.
+- Every chart has a custom tooltip showing the series label, the value with adaptive-unit formatting, the relevant percentile marker where applicable, and `n` where applicable.
+- Area and bar charts use a subtle gradient fill tuned per theme; line charts use a 2px stroke at full palette value.
+- Gridlines render at low opacity; axis ticks use the muted-text token; axis labels respect the typography scale.
+- Every chart reveals with a single 200ms fade-in on mount; no per-bar or per-point stagger; `prefers-reduced-motion` disables the reveal.
+
+### Navigation
+- Navigation is a collapsible sidebar with icons and labels, visible on desktop and tablet.
+- Active route is indicated by a clear visual treatment (color + spatial cue); hover and focus states are distinct.
+- On the narrowest supported viewports the sidebar collapses to icons-only; a toggle expands it.
+- Every route in the current app remains reachable; no URL changes.
+
+### FilterBar
+- Date range uses a single control with four quick presets (7 days, 30 days, 90 days, custom) plus a date picker for custom ranges.
+- Repo filter uses a searchable multi-select popover populated from the ingested repo list; no comma-separated text entry.
+- Jira project filter uses a searchable multi-select popover populated from the ingested project list; no comma-separated text entry.
+- Bots and business-hours toggles use a segmented control (not a checkbox).
+- Every filter control is keyboard-navigable; the popovers use accessible dialog/listbox semantics.
+- The active filter scope is encoded in the URL query string; reload preserves scope; copying the URL shares the scope.
+
+### Scope summary
+- Below the filter bar, scope renders as a compact chip row: window, repo count, project count, PR count, issue count, workflow-run count, team (if any).
+- Counts that map to a filtered list view are themselves clickable; clicking drills through.
+
+### Metric card
+- Every metric card uses the shared card surface, padding rhythm, and header treatment.
+- The card header renders: title, SPACE-dimension badge, n-badge (color-coded), proxy badge if applicable, CHAOSS id if applicable, and a trend sparkline where the metric supports one.
+- The card body renders the primary visualization (big number, boxplot, or chart); the card footer renders the definition and (if present) the formula in mono.
+- A failed prerequisite replaces the body with a prominent warning — visibly more attention-grabbing than the current faint-yellow box — that names the unmet prerequisite and links to docs.
+- Small-N (red n-badge) is visually inescapable: it colors the card's accent strip, not just the badge glyph.
+
+### Loading, empty, error
+- Every loading state is a skeleton matching the final layout; skeleton shapes match card/chart/table dimensions; no cumulative layout shift between skeleton and final render.
+- Every empty state uses the redesigned `EmptyState` pattern: a small functional icon, a headline, a reason sentence, and a docs link.
+- Every error state renders an on-brand error card with the error message and a retry affordance.
+- The "ready but no data" state for the whole app (health returns `ready: false`) uses the same redesigned empty pattern, not a plain text page.
+
+### Motion
+- Transitions for color, opacity, and transform default to 150–250ms ease-out.
+- Chart reveal is a single 200ms fade-in on mount; no entrance animation on filter change (only the opacity transition between data states).
+- Hover states transition color in 100ms; focus rings appear instantly (no fade) for keyboard affordance.
+- `prefers-reduced-motion: reduce` disables chart reveal, all non-essential transitions, and any page transition; essential state changes remain visible (instant).
+
+### Focus and keyboard
+- Every interactive element has a visible focus ring (2px offset, token-driven color) meeting WCAG AA contrast in both themes.
+- Tab order is logical: brand → theme toggle → nav → filters → main content → footer.
+- Escape dismisses any open popover; Enter/Space activates buttons; arrow keys navigate within listboxes.
+
+### Anti-pattern stance in the visual layer
+- The "No engineer leaderboards. No lone means." footer line becomes a first-class piece of the design voice — on-brand typography, always present, subtle but unmissable.
+- The visual prominence of n-badges, prereq warnings, and proxy badges increases relative to the current build; none of them are faded or hidden in the card header.
+- The anti-pattern audit (from spec 002) re-runs on the refresh: no new surface exposes a per-engineer ranking; no new chart renders a lone arithmetic mean.
+
+---
+
+## Research Notes
+
+- **DX (getdx.com)** — positions as "developer intelligence for the AI era"; named frameworks include DX Core 4 (blends DORA + SPACE + DevEx), TrueThroughput™, DXI. Role-based dashboards: Group, Personal, Organization. Visual aesthetic is restrained and editorial: heavy whitespace, minimal chromatic color, content-forward hierarchy. **Caution:** their Personal dashboard ships IC-level metrics — the exact anti-pattern surface our platform rejects. We inherit their visual voice, not their IA.
+  - [Introducing the DX Dashboard](https://getdx.com/blog/introducing-dx-dashboard/)
+  - [Compare DX](https://getdx.com/compare-dx/)
+- **Apache DevLake** — Grafana-native. Modular by data source (GitLab / Jenkins / Jira / SonarQube). Ships 10–20 pre-built dashboards; customization via Grafana's SQL editor over the domain-layer schema. **Counter-reference:** generic Grafana aesthetic (gauge-heavy, timeseries-spammy); zero stance on prereqs, percentile honesty, sample size, or empty states; mixes individual and team data across the same dashboard. We deliberately design to look nothing like this.
+  - [DevLake DORA docs](https://devlake.apache.org/docs/DORA/)
+  - [Deep-dive into DevLake dashboards (CloudifyOps)](https://medium.com/@CloudifyOps/from-data-to-decisions-a-deep-dive-into-apache-devlake-s-dashboards-ea8d5ae2f2d9)
+- **shadcn/ui charts** — the 2026-canonical Recharts wrapper pattern. CSS custom properties `--chart-1` through `--chart-N` defined in `oklch()`; thin `ChartContainer` / `ChartTooltip` / `ChartLegend` wrappers; `accessibilityLayer` prop enabled by default; theme-aware via CSS tokens. We adopt the **pattern** (not the npm dep); our wrappers are hand-rolled.
+  - [shadcn/ui chart docs](https://ui.shadcn.com/docs/components/radix/chart)
+- **Recharts polish techniques** — `<defs>` + `<linearGradient>` for area fills; `content` prop on `Tooltip` for custom components; `strokeDasharray="3 3"` for gridlines; `ReferenceLine` for targets; tabular numerics on axis ticks; tuned animation (default is too fast and per-series — we override).
+  - [Paige Niedringhaus on Recharts styling](https://www.paigeniedringhaus.com/blog/build-and-custom-style-recharts-data-charts/)
+  - [LeanyLabs — Recharts gradients, overlays, SSR](https://leanylabs.com/blog/awesome-react-charts-tips/)
+  - [Reshaped Recharts guidelines](https://www.reshaped.so/docs/getting-started/guidelines/recharts)
+- **OKLCH color space** — perceptually uniform; makes light/dark theme flips retain tonal balance; lets us spread chart colors across hue with fixed lightness/chroma so no single series visually dominates. Native CSS; evergreen-browser baseline.
+  - [oklch.net](https://oklch.net/)
+- **Dashboard information-density research** — information overload is the primary UX complaint for 46.7% of dashboard users; remedies are visual hierarchy, 2–3 font families maximum, weight-based emphasis rather than family proliferation, metric definitions kept one click away, Z-pattern scanning respected.
+  - [UXPin — dashboard design principles](https://www.uxpin.com/studio/blog/dashboard-design-principles/)
+- **Editorial-calm peers** — Linear and Vercel both ship design systems that prove "dashboard chrome" can feel like a magazine: minimal palette (Vercel at oklch(0 0 0) / oklch(1 0 0) with single accent), disciplined type, generous whitespace. These are visual peers to aim toward.
+  - [Vercel Geist colors](https://vercel.com/geist/colors)
+  - [Linear design redesign](https://linear.app/now/how-we-redesigned-the-linear-ui)
+
+---
+
+## Open Source Decisions
+
+| Tool | Solves | Decision | Reason |
+|------|--------|----------|--------|
+| Recharts (already a dep) | Chart rendering | **Use** | Stays the chart engine; we layer a thin wrapper over it. |
+| shadcn/ui charts | Chart wrapper primitives | **Wrap (adopt pattern, not dep)** | shadcn is copy-paste by convention, not an npm dep; we inherit the OKLCH-variable-plus-wrapper pattern without pulling Radix peer deps we don't want. |
+| Radix UI primitives (tooltip, dropdown, dialog, popover) | Accessible interactive primitives | **Use — narrow adoption only** | Hand-rolling accessible menus and tooltips correctly is weeks of work with many WCAG pitfalls; Radix is unstyled, surgical, small per primitive. Narrow scope prevents the "whole zoo" footprint. |
+| Inter (self-hosted) | Editorial sans typography | **Use** | Canonical dashboard sans; self-host for perf and offline. |
+| JetBrains Mono (self-hosted) | Monospace for numbers / code / formulas | **Use** | Pairs cleanly with Inter; excellent tabular numerics. |
+| Tailwind CSS | Utility-first styling | **Skip** | Current hand-rolled CSS plus a token system covers the need; Tailwind migration is large, mostly aesthetic. |
+| framer-motion | Animation | **Skip** | CSS transitions and `@keyframes` cover our motion budget (150–250ms, single chart reveal). framer-motion is overkill. |
+| cmdk (command palette) | Keyboard-driven navigation | **Skip** | Sidebar navigation redesign covers the ergonomics; command palette is per user feedback out of scope. |
+| Visx, Nivo, ECharts | Alternative charting | **Skip** | Recharts wrapper layer is sufficient; migration cost is high. |
+| next-themes | Theme switching | **Skip** | Fifteen-line `useEffect` plus a `[data-theme]` attribute covers this. |
+| Hand-drawn illustrations / Lottie | Empty-state hero art | **Skip** | Small functional icons are the aesthetic fit; heroes would feel loud against editorial restraint. |
+
+---
+
+## Strategic decisions
+
+1. **Editorial-calm aesthetic over dense Grafana-style chrome.** Visual voice is muted palette, generous whitespace, disciplined typography, subtle motion. Rejected alternative: high-density gauge-heavy "ops dashboard" aesthetic. Reason: our metrics are honest and the visual voice should match; density without hierarchy invites misreading.
+2. **Light + dark themes both first-class from day one.** `prefers-color-scheme` on first visit; manual toggle persists in localStorage. Rejected alternative: dark-only (current). Reason: getdx is light-default; dark-only locks out daylight-bright environments and signals "tooling" rather than "product."
+3. **OKLCH-based semantic token layer.** Replaces the current 9 raw hex variables with a semantic layer (`--color-surface`, `--color-surface-raised`, `--color-text`, `--color-text-muted`, `--color-brand`, `--color-good`, `--color-warn`, `--color-bad`, `--chart-1` through `--chart-6`, plus focus/border/overlay tokens). Rejected alternative: stay with raw hex. Reason: OKLCH gives tonally-consistent flips across themes and a perceptually-uniform chart palette at no cost.
+4. **Typography: Inter + JetBrains Mono, self-hosted.** Five-step size scale; three weights; tabular numerics on all metric figures. Rejected alternative: `system-ui` stack. Reason: editorial polish requires real typography discipline; system-ui looks different on every OS.
+5. **Chart primitive wrapper layer.** A hand-rolled thin wrapper over Recharts exposes palette-aware and theme-aware primitives for tooltip, legend, axis, gridline, container, and animation. Ad-hoc per-page chart styling is eliminated. Rejected alternative: keep current per-page styling. Reason: cross-chart cohesion is the whole point of the visual refresh.
+6. **Narrow Radix UI adoption (tooltip, dropdown, dialog, popover only).** We adopt four primitives, not the ecosystem. Rejected alternative: hand-roll with `<details>` and `<dialog>` natives. Reason: accessible menus and tooltips done correctly take weeks; Radix is small per-primitive and gets WCAG details right.
+7. **Navigation becomes a collapsible sidebar with icons and labels.** Replaces the current 11-item horizontal anchor nav (which wraps on laptop widths). Rejected alternative: keep horizontal. Reason: sidebar scales to N routes, active-state ergonomics are better, matches peer set (Linear, Vercel, DX).
+8. **FilterBar redesign: date range with presets + searchable multi-select popovers + segmented toggles.** Comma-separated text inputs for repos and Jira projects leak the data model; date presets (7d/30d/90d/custom) match how operators actually think; segmented control replaces checkboxes for binary toggles. Rejected alternative: polish current inputs only. Reason: current UX friction is real; controls should speak the user's vocabulary.
+9. **URL-durable filter scope.** Scope is encoded in the URL query string; reload preserves it; the URL is shareable. Rejected alternative: in-memory state only. Reason: free UX win riding on the FilterBar redesign; also future-proof for any "share this view" workflow without committing to saved-preset infrastructure.
+10. **Scope-summary chip row replaces the one-line sentence.** Seven compact chips (window, repos, projects, PR count, issue count, workflow-run count, team); drill-through where sensible. Rejected alternative: keep the sentence. Reason: chips are cleaner visually, easier to scan, tappable where drill-through applies.
+11. **Motion budget: subtle only, reduced-motion-aware, no number animation.** 150–250ms transitions; single chart reveal on mount; `prefers-reduced-motion` disables non-essential motion. No odometers, no stagger, no hover bounce. Rejected alternative: richer choreography. Reason: data viz should be still; motion belongs to state change.
+12. **Skeleton loading replaces "Loading…" strings everywhere.** Skeletons match the final layout; no cumulative layout shift; perceived performance improves. Rejected alternative: spinners or text. Reason: layout-shaped skeletons are the modern loading standard and cost little to implement.
+13. **Single-release refresh, no feature flag.** The visual refresh ships as one coherent change. Rejected alternative: progressive migration behind a flag. Reason: half-themed UI is worse than either; brand coherence outweighs incremental velocity.
+14. **Anti-pattern stance visually reinforced.** The "No engineer leaderboards. No lone means." line becomes first-class design voice; n-badges, prereq warnings, proxy badges carry more visual weight than today; the red-state small-N accent colors the whole card strip, not just the badge. Rejected alternative: keep current subtlety. Reason: the visual layer either carries the stance or silently undermines it.
+15. **Tiny brand-mark upgrade.** "dev-metrics" wordmark becomes a compact lowercase treatment with a subtle monospace glyph. Rejected alternative: stay ASCII. Reason: the header is the first visual impression; thirty minutes of polish rides on every screen for the product's lifetime.
+16. **Counter-reference, not peer-clone.** The refresh is visually informed by getdx, Linear, and Vercel, and actively designed to not look like Grafana or DevLake. Rejected alternative: "Grafana plus some polish." Reason: our stance is the opposite of Grafana's stance; the visual voice should reflect that.
+
+---
+
+## Acceptance Criteria (outcome-level)
+
+1. The app supports a working light theme and dark theme. A control in the header toggles between them; the choice persists across sessions; `prefers-color-scheme` is honored on first visit. Both themes are equally polished — dark is not a brightness filter over light.
+2. Every rendered color in the app derives from a semantic design token. No page hard-codes a hex value. The token layer is defined in OKLCH.
+3. Every chart in the app uses the shared palette, gridline style, axis style, legend style, and tooltip style. A side-by-side screenshot of any two charts from any two pages is recognizably the same product.
+4. Every chart has a custom tooltip rendering: the series label, the value with adaptive-unit formatting, the percentile label where applicable, and `n` where applicable.
+5. Every chart animates in with a single 200ms fade-in on mount; no per-series or per-point stagger; `prefers-reduced-motion: reduce` disables the reveal entirely.
+6. Typography is unified: a single sans family (Inter) for UI text, a single mono family (JetBrains Mono) for numbers, code, SHAs, formulas, and metric IDs; a 5-step size scale; 3 weights; tabular numerics on every metric figure.
+7. Navigation is a collapsible sidebar with icons and labels; it scales to the current 11 routes without wrapping; the active route has a clear visual indication; on narrow viewports it collapses to icons-only with an expand toggle.
+8. The FilterBar uses: a date-range control with presets (7d / 30d / 90d / custom); a searchable multi-select popover for repos (no comma-text); a searchable multi-select popover for Jira projects (no comma-text); a segmented control for the bots and business-hours toggles. Every control is keyboard-navigable.
+9. The active filter scope is encoded in the URL query string. Reloading the page preserves scope. Copying the URL and pasting it into a new tab restores the same scope.
+10. The scope summary renders as a chip row below the filter bar. Chips that map to a drill-through list view are themselves clickable.
+11. Every metric card uses the shared card surface, padding rhythm, and header. A failed prerequisite produces a prominent warning (visually stronger than the current faint-yellow treatment) naming the unmet prerequisite and linking to docs. A red-state (n < 30) small-N badge colors the card's accent strip, not just the badge glyph.
+12. Every loading state is a skeleton shaped like the final layout. No bare "Loading…" text anywhere in the app. No cumulative layout shift between skeleton and final render.
+13. Every empty state uses the redesigned pattern: small functional icon, headline, reason, docs link. The "ready but no data" whole-app state uses the same pattern, not a plain text page.
+14. Every error state renders an on-brand error card with the error message and a retry affordance.
+15. Every interactive element has a visible focus ring meeting WCAG AA contrast in both themes. Tab order is logical. Escape dismisses popovers. Enter/Space activates buttons. Arrow keys navigate within listboxes.
+16. The "No engineer leaderboards. No lone means." footer renders in the new typography and on-brand spacing; it reads as design voice, not afterthought.
+17. Performance: first contentful paint is within 1 second at current dataset scale; no regression compared to the pre-refresh build. Font loading uses `font-display: swap`. Theme initialization does not produce FOUC or layout shift.
+18. Accessibility audit passes WCAG AA: every text element in both themes meets contrast minimums; every chart element (axis, tick, legend) meets contrast minimums; `prefers-reduced-motion` disables every non-essential animation.
+19. Anti-pattern audit on the refresh: no new surface exposes a per-engineer ranking; no new chart renders a lone arithmetic mean; every metric card declares its prerequisites and (if applicable) its proxy badge; aggregated team data is never co-located with individual data on the same page. n-badges, prereq warnings, and proxy badges carry more visual weight than in the pre-refresh build, not less.
+20. Every existing route, API endpoint, and URL pattern remains reachable. No breaking change to any consumer.
+
+---
+
+## Documentation Impact (high-level)
+
+- `docs/design-system.md` — **new**. Documents the token layer (OKLCH semantic tokens), typography scale, spacing rhythm, motion principles, component guidelines, chart primitive contract, theme API. This becomes the reference for anyone touching the frontend.
+- `docs/anti-patterns.md` — adds a section on "visual honesty" explaining why the n-badge, prereq warning, and SPACE badge visual prominence is part of the anti-pattern stance. Grafana looks objective but hides prerequisites; we make them visually first-class. This is the philosophical rationale behind strategic decision #14.
+- `docs/architecture.md` — notes the theme system (CSS custom properties plus `[data-theme]` attribute), the token layer, and the chart primitive wrapper pattern. No architectural change to the backend or data model.
+- `README.md` — refresh the screenshots section to show the new visuals; add a Frontend subsection pointing at `docs/design-system.md`.
+- `CHANGELOG.md` — entry for the visual refresh landing (no behavioral metric changes).
+
+---
+
+## Out of Scope
+
+- New metric endpoints, new ingestion, new metric data, new routes. (One read-only UI-scope enumeration endpoint is permitted per Constraints, for the FilterBar popovers.)
+- Per-engineer dashboards, Personal / IC views, leaderboards, any individual-comparison surface.
+- Command palette (⌘K) and keyboard-driven global action search.
+- Saved filter presets or bookmarks UI (URL-durable scope covers the share-a-view case).
+- Slack integration, email notifications, alerts, scheduled reports, export-to-PDF.
+- Multi-tenant, SSO, OAuth, authentication of any kind.
+- Mobile-first responsive layouts (tablet + desktop are the priority; mobile is functional but not optimized).
+- Internationalization / localization.
+- Replacing Recharts with a different charting library.
+- A user-facing theme editor or customization panel.
+- Animation on numbers (odometers, counting, staggered reveals, hover bounces).
+- Hand-drawn illustrations, Lottie animations, hero imagery.
+- Tailwind CSS migration (and any other utility-first CSS framework migration).
+- Progressive / flag-gated rollout of the visual refresh.
+- Real-time / streaming dashboard updates; the existing on-page-load query model stays.
+- Customizable per-team metric thresholds, alerts, or per-user preferences beyond theme choice.

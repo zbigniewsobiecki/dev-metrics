@@ -1,0 +1,212 @@
+---
+id: 004
+slug: cli-query
+plan: 1
+plan_slug: handlers
+level: plan
+parent_spec: docs/specs/004-cli-query.md
+depends_on: []
+status: done
+---
+
+# 004/1: Shared query-handler layer (refactor)
+
+> Part 1 of 3 in the 004-cli-query plan. See [parent spec](../../specs/004-cli-query.md).
+
+## Summary
+
+Extract the envelope-composition code currently inline in `src/server/app.ts` into a new `src/query/` module that both the HTTP routes (today) and the CLI commands (plan 3) will consume. This is a **pure refactor** — zero user-visible change, zero new dependencies, zero behavior change on the HTTP API.
+
+The shared module exposes one function per metric route returning the same `{ data, meta }` envelope the HTTP routes produce today. `src/server/app.ts` becomes a thin adapter layer: each route parses query params → calls a query handler → returns the handler's envelope as JSON.
+
+This plan is load-bearing for AC #8 ("no duplication, byte-identical envelope"): it creates the single source of truth that plan 3's CLI commands will reuse. Without this plan, the CLI would either re-implement envelope logic (duplication) or call into HTTP-layer internals (wrong layering).
+
+**Components delivered:**
+- `src/query/envelope.ts` — `envelopeFor()` moved from `app.ts`
+- `src/query/handlers.ts` — one typed handler per metric route + drill-through
+- `src/query/filter-schema.ts` — `FilterSchema` moved from `src/server/filters.ts`
+- `src/server/app.ts` — refactored to use `src/query/` handlers (adapter pattern)
+- `src/server/filters.ts` — re-exports `parseFilters` from the moved schema (or deleted; decide during impl)
+
+**Deferred to later plans in this spec:**
+- Plan 2: CLI output formatters, CLI filter parser, date DSL, exit codes, new deps (`chalk`, `cli-table3`).
+- Plan 3: commander subcommand wiring for `get/list/trend/pr/issue/scope/boards/catalog`, per-metric `--help`, anti-pattern guardrail test, all user-facing docs.
+
+---
+
+## Spec ACs satisfied by this plan
+
+Partial-chain contributions only. Plan 3 completes each when it wires the CLI consumer.
+
+- Spec AC #5 (filter flags match server 1:1) — **partial**: moves `FilterSchema` to a shared location so CLI + HTTP import the same zod schema. Plan 2 builds the CLI-side parser; plan 3 wires it.
+- Spec AC #8 (no duplication, byte-identical envelope) — **partial**: creates the single shared handler module. Plan 3 proves the CLI consumes it (tests assert CLI output + HTTP output are byte-identical for the same inputs).
+- Spec AC #9 (pr/issue drill-through same envelope as HTTP) — **partial**: moves `loadPullRequestDetail` / `loadIssueDetail` equivalents into `src/query/drill-through.ts`. Plan 3 wires CLI commands.
+- Spec AC #10 (trend command) — **partial**: moves trend-dispatch logic into `src/query/handlers.ts::runTrend`. Plan 3 wires the CLI command.
+- Spec AC #11 (scope command) — **partial**: exposes `runScopeSummary` from `src/query/handlers.ts`. Plan 3 wires CLI.
+- Spec AC #12 (boards command) — **partial**: exposes `runBoards` from `src/query/handlers.ts`. Plan 3 wires CLI.
+
+---
+
+## Depends On
+
+- Nothing. This plan is Layer 0.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Move `envelopeFor` to `src/query/envelope.ts`
+
+**Tests first** (`src/query/envelope.test.ts`):
+- `envelopeFor('dora_df', 47)` — returns `{ metric, definition, formula, chaossId, unit, sampleN: 47, proxy: undefined, prereq: undefined, space }` with definition/formula/etc. sourced from `METRICS`.
+- `envelopeFor('pr_cycle_pickup', 0)` — returns envelope with `sampleN: 0`; no crash on small-N.
+- `envelopeFor('unknown_id', 0)` — returns envelope with `definition: undefined`; no crash.
+- `envelopeFor('dora_lt', 47, 'default-branch-merges', { ok: true, source: 'deployments' })` — threads `proxy` and `prereq` into the result unchanged.
+- `envelopeFor('flow_efficiency', 0, undefined, { ok: false, reason: 'No Jira board configured' })` — threads `prereq` without `source`.
+
+**Implementation** (`src/query/envelope.ts`):
+- Function signature: `export function envelopeFor(metricId: string, sampleN: number, proxy?: string, prereq?: { ok: boolean; reason?: string; source?: string }): MetricEnvelope`
+- `MetricEnvelope` interface: identical shape to what `app.ts::envelopeFor` currently returns (metric, definition, formula, chaossId, unit, sampleN, proxy, prereq, space).
+- Body: verbatim move from `src/server/app.ts:503-521`. Import `getMetric` from `../metrics/registry.js`.
+
+### 2. Move `FilterSchema` to `src/query/filter-schema.ts`
+
+**Tests first** (`src/query/filter-schema.test.ts`):
+- `parseFilters({ from: '2026-03-01', to: '2026-04-01' })` — returns `{ from, to }` with undefined optional fields.
+- `parseFilters({ from, to, repos: 'a/b,c/d' })` — splits CSV into `['a/b', 'c/d']`.
+- `parseFilters({ from, to, repos: ['a/b', 'c/d'] })` — passes array through unchanged.
+- `parseFilters({ from, to, includeBots: 'true' })` — coerces string `'true'` → boolean `true`.
+- `parseFilters({ from, to, includeBots: 'false' })` — coerces → `false`.
+- `parseFilters({ from, to, boardId: '42' })` — coerces string → number 42.
+- `parseFilters({ from, to, team: null })` — preserves null.
+- `parseFilters({})` — throws zod error (from + to required).
+
+**Implementation** (`src/query/filter-schema.ts`):
+- Move `FilterSchema` + `parseFilters` verbatim from `src/server/filters.ts`. Import `MetricScope` from `../metrics/scope.js`.
+- `src/server/filters.ts` becomes a single-line re-export: `export { parseFilters, FilterSchema } from '../query/filter-schema.js';` — or delete it entirely and update the one import site in `app.ts`. Prefer deletion if the grep shows only one consumer.
+
+### 3. Create `src/query/handlers.ts` with one handler per metric route
+
+Shape: each handler is `async (db: Db, scope: MetricScope, cfg: Config) => { data, meta }`. The `meta` shape matches today's HTTP response's `meta`. Handlers call the existing `compute*` functions — no metric-math reimplementation.
+
+**Tests first** (`src/query/handlers.test.ts`, against a seeded in-memory DB or the existing test-db helper):
+- `runDora(db, scope, cfg)` — returns `{ data: DoraResult, meta: { df, lt, cfr, mttr } }` with meta envelopes populated.
+- `runPrCycle(db, scope, cfg)` — returns `{ data: PrCycleResult, meta: { coding, pickup, review, merge } }`; each meta envelope carries correct `sampleN` sourced from `data.{component}.n`.
+- `runFlow(db, scope, cfg)` — returns `{ data: FlowResult, meta: { throughput, wip, efficiency, distribution } }`; flow-efficiency prereq propagated.
+- `runCfd(db, scope, cfg)` — returns `{ data: CFDResult, meta }`; when `scope.boardId` is undefined, `data.prereq.ok` is false.
+- `runTimeInStatus(db, scope, cfg)` — same boardId-prereq behavior.
+- `runCycleTimeByType(db, scope, cfg)` — returns per-type distributions.
+- `runReviewHealth(db, scope, cfg)` — returns coverage/depthComments/depthReviewers/requestedChanges envelopes.
+- `runReviewIterations(db, scope, cfg)` — returns iterations dist + meta.
+- `runQuality(db, scope, cfg)` — returns `{ reopenRate, revertRate }` + meta.
+- `runCiPipelines(db, scope, cfg)` — returns counts/duration/flakyShas + meta.
+- `runOutliers(db, scope, cfg)` — returns the five categories including `ticketHops`.
+- `runBottlenecks(db, scope, cfg)` — returns stale-PR / aging-ticket / reviewer-load + meta.
+- `runHotspots(db, scope, cfg)` — returns `{ files, meta }`.
+- `runSprints(db, scope, cfg)` — returns `{ summary, sprints }` + meta.
+- `runForcePush(db, scope, cfg)` — returns force-push dist + meta.
+- `runTrend(db, scope, cfg, { metric: string, percentile?: 'p50'|'p75'|'p85'|'p95', weeks?: number })` — dispatches to the correct trend function; returns `{ data: { metric, percentile, weeks, series: TrendPoint[] } }`.
+- `runScopeSummary(db, scope)` — returns `{ data }` matching today's `/api/scope-summary` shape.
+- `runBoards(db)` — returns `{ boards: Board[] }`. No scope needed.
+- `runCatalog()` — returns `{ metrics: METRICS }`. No db needed.
+- `loadPullRequestDetail(db, prId: string)` — returns `{ pr, reviews, comments, timeline, commits }` matching today's `/api/pulls/:id` response.
+- `loadIssueDetail(db, key: string)` — returns `{ issue, changelog }` matching today's `/api/issues/:key` response.
+
+For each handler, tests seed minimal fixture data (or reuse the existing `buildTestDb()` helper if present), invoke the handler, and assert the envelope-shape invariants that matter for AC #8 — NOT metric-math correctness (that's covered by the existing `compute*` tests).
+
+**Implementation** (`src/query/handlers.ts`):
+- Export each `run*` function with a typed signature.
+- Each function body: call the corresponding `compute*` from `src/metrics/*.ts`, then assemble `{ data, meta }` using `envelopeFor` from `src/query/envelope.ts`.
+- For DORA and PR-cycle, the meta block uses `envelopeFor` four times (one per sub-metric) — identical to `app.ts` today.
+- `runTrend` takes an extra `trendParams` arg (metric id + percentile + weeks). Internally dispatches by metric id to the correct `computeX` + percentile selector — same logic currently in `app.ts:420-490` (or wherever the trend route handler lives).
+- `loadPullRequestDetail` / `loadIssueDetail` — move the existing inline handlers from `app.ts` (the `/api/pulls/:id` and `/api/issues/:key` bodies) into typed functions that return a plain object.
+
+### 4. Refactor `src/server/app.ts` to use the new handlers
+
+**Tests first:** the existing server integration tests (`src/server/*.test.ts`) must still pass unchanged. No new tests needed here — invariance is the spec.
+
+**Implementation** (`src/server/app.ts`):
+- Delete the inline `envelopeFor` at line 503 (moved).
+- Replace each `metricRoute(...)` call with a thin HTTP handler: parse `c.req.query()` via `parseFilters`, call the matching `run*` from `src/query/handlers.ts`, return `c.json(result)`. The `run*` already returns `{ data, meta }` — no more meta-builder callback needed.
+- The `metricRoute` helper itself becomes unnecessary once handlers return the envelope directly; remove it. Each route becomes 3–5 lines.
+- Drill-through routes (`/api/pulls/:id`, `/api/issues/:key`) become thin wrappers over `loadPullRequestDetail` / `loadIssueDetail`.
+- `/api/scope-summary` → `runScopeSummary`.
+- `/api/boards` → `runBoards`.
+- `/api/metrics/catalog` → `runCatalog`.
+- `/api/metrics/trend` — parse query params for `metric`/`percentile`/`weeks`, pass to `runTrend`.
+- The `staticDir` and SPA-fallback wiring stays put.
+- `startServer` and `buildApp` signatures unchanged.
+
+Expected line-count delta: `app.ts` shrinks from ~556 lines to roughly 250 (routing + HTTP glue only). The ~300 lines of envelope-assembly logic moves to `src/query/handlers.ts`.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/query/envelope.test.ts` — 5 tests covering `envelopeFor` in isolation.
+- [ ] `src/query/filter-schema.test.ts` — 8 tests covering `parseFilters` edge cases.
+- [ ] `src/query/handlers.test.ts` — 20 tests, one per `run*` / `load*` function, asserting envelope shape + `sampleN` threading + prereq propagation. Uses the existing test-DB helper.
+
+### Integration tests
+- [ ] Existing `src/server/*.test.ts` all pass unchanged. Invariance proves the refactor is behavior-preserving.
+
+### Acceptance tests
+- [ ] `pnpm test:run` green (server tests + new `src/query/*.test.ts` tests).
+- [ ] `pnpm typecheck` green.
+- [ ] `pnpm lint` green.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `src/query/envelope.ts`, `src/query/handlers.ts`, `src/query/filter-schema.ts` exist and are importable.
+2. `src/query/handlers.ts` exports a `run*` function for every existing metric route and a `load*` function for each drill-through route.
+3. `src/server/app.ts` imports from `src/query/` and contains no inline envelope-assembly logic (`envelopeFor` is only defined in `src/query/envelope.ts`).
+4. All 22 existing HTTP routes return the same JSON body shape as before the refactor (verified by the existing server integration tests passing unchanged).
+5. Every `run*` / `load*` handler is directly unit-testable without starting an HTTP server.
+6. `pnpm build` passes.
+7. `pnpm test:run` passes (server tests + new `src/query/*.test.ts`).
+8. `pnpm lint` passes.
+9. All documentation listed in this plan's Documentation Impact has been updated.
+10. All new/modified code has corresponding tests.
+
+**Partial-state criterion (ships dormant code):**
+- `src/query/` exists and is consumed by the server today; no CLI consumer yet. The module is reviewable in isolation.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `CHANGELOG.md` | Add `### Changed (spec 004 plan 1 — handlers)` entry under `[Unreleased]` noting the extraction of `src/query/` and the server's conversion to an adapter layer. Note: zero user-visible change. |
+
+No other docs change in this plan. README, metrics.md, architecture.md, anti-patterns.md edits land in plan 3, when the CLI is actually user-visible.
+
+---
+
+## Out of Scope (this plan)
+
+- CLI commander wiring (plan 3).
+- Output formatters, TTY detection, exit-code taxonomy (plan 2).
+- New dependencies `chalk` / `cli-table3` (plan 2).
+- Date DSL for `--from 30d` (plan 2).
+- Any user-facing doc update (plan 3).
+- Changing any metric's math or envelope shape — this is a pure refactor.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 — `src/query/{envelope,filter-schema,handlers}.ts` exist and are importable
+- [x] AC #2 — 20 `run*` + 2 `load*` functions in `src/query/handlers.ts` covering every route the plan enumerated
+- [x] AC #3 — `rg envelopeFor src/server/app.ts` returns 0 matches; inline envelope code gone
+- [x] AC #4 — 19/19 existing `src/server/app.test.ts` integration tests pass unchanged (invariance)
+- [x] AC #5 — `src/query/handlers.test.ts` (25 tests) invokes every `run*`/`load*` directly against an in-memory DB, no HTTP
+- [x] AC #6 — `pnpm build` passes
+- [x] AC #7 — `pnpm test` passes (304/304 green: 51 test files, including the new 38 query tests)
+- [x] AC #8 — `pnpm lint` passes (biome check clean on 131 files)
+- [x] AC #9 — CHANGELOG `[Unreleased]` "Changed (spec 004 plan 1 — handlers)" entry added
+- [x] AC #10 — every new file (`envelope.ts`, `filter-schema.ts`, `handlers.ts`) has a paired `*.test.ts`

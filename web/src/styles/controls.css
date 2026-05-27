@@ -1,0 +1,310 @@
+/*
+ * Filter controls — DateRangePicker, MultiSelectPopover, SegmentedControl,
+ * ScopeChipRow. Tokens drive every colour; keyboard-and-a11y semantics
+ * carried by the components.
+ */
+
+/*
+ * DateRangePicker.
+ */
+.date-range-picker {
+  position: relative;
+}
+
+.date-range-picker__trigger,
+.multi-select-popover__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  height: 32px;
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  color: var(--color-text);
+  font-size: var(--font-size-md);
+  cursor: pointer;
+  transition:
+    border-color var(--motion-duration-fast) var(--motion-ease-out),
+    background var(--motion-duration-fast) var(--motion-ease-out);
+}
+
+.date-range-picker__trigger:hover,
+.multi-select-popover__trigger:hover {
+  border-color: var(--color-border-strong);
+}
+
+.date-range-picker__label {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  color: var(--color-text);
+}
+
+.date-range-picker__menu,
+.multi-select-popover__content {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 200px;
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px -2px var(--color-overlay);
+  padding: 6px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.date-range-picker__item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: var(--color-text);
+  padding: 6px 10px;
+  border-radius: 4px;
+  font-size: var(--font-size-md);
+  cursor: pointer;
+}
+.date-range-picker__item:hover {
+  background: var(--color-surface-sunken);
+}
+
+.date-range-picker__separator {
+  height: 1px;
+  background: var(--color-border);
+  margin: 4px 0;
+}
+
+.date-range-picker__custom {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--color-border);
+}
+.date-range-picker__custom label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+.date-range-picker__custom input[type='date'] {
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--color-border);
+  color: var(--color-text);
+  padding: 4px 6px;
+  border-radius: 4px;
+  font-size: var(--font-size-md);
+}
+
+/*
+ * MultiSelectPopover.
+ */
+.multi-select-popover {
+  position: relative;
+}
+
+.multi-select-popover__trigger-label {
+  font-weight: var(--font-weight-medium);
+}
+
+.multi-select-popover__trigger-count {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--color-surface-sunken);
+}
+
+.multi-select-popover__content {
+  min-width: 260px;
+  padding: 8px;
+}
+
+.multi-select-popover__search {
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--color-border);
+  color: var(--color-text);
+  padding: 6px 8px;
+  border-radius: 4px;
+  font-size: var(--font-size-md);
+  margin-bottom: 6px;
+}
+
+.multi-select-popover__list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.multi-select-popover__option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  border: none;
+  color: var(--color-text);
+  padding: 6px 8px;
+  border-radius: 4px;
+  font-size: var(--font-size-md);
+  cursor: pointer;
+  text-align: left;
+}
+.multi-select-popover__option:hover {
+  background: var(--color-surface-sunken);
+}
+
+.multi-select-popover__checkbox {
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: 3px;
+  display: inline-block;
+  flex-shrink: 0;
+  background: var(--color-surface);
+  position: relative;
+}
+.multi-select-popover__checkbox[data-checked='true'] {
+  background: var(--color-brand);
+  border-color: var(--color-brand);
+}
+.multi-select-popover__checkbox[data-checked='true']::after {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 0px;
+  width: 5px;
+  height: 9px;
+  border: solid var(--color-surface);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.multi-select-popover__loading,
+.multi-select-popover__empty {
+  padding: 6px 8px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}
+
+.multi-select-popover__footer {
+  display: flex;
+  justify-content: space-between;
+  padding-top: 6px;
+  margin-top: 4px;
+  border-top: 1px solid var(--color-border);
+}
+
+.multi-select-popover__action {
+  background: transparent;
+  border: none;
+  color: var(--color-brand);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.multi-select-popover__action:hover {
+  text-decoration: underline;
+}
+
+/*
+ * SegmentedControl.
+ */
+.segmented-control {
+  display: inline-flex;
+  gap: 0;
+  padding: 2px;
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+}
+
+.segmented-control__option {
+  background: transparent;
+  border: none;
+  color: var(--color-text-muted);
+  padding: 4px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: var(--font-size-sm);
+  transition:
+    background var(--motion-duration-fast) var(--motion-ease-out),
+    color var(--motion-duration-fast) var(--motion-ease-out);
+}
+.segmented-control__option:hover {
+  color: var(--color-text);
+}
+.segmented-control__option[data-active='true'] {
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+  font-weight: var(--font-weight-medium);
+  box-shadow: 0 1px 2px -1px var(--color-overlay);
+}
+
+/*
+ * FilterBar composition.
+ */
+.filter-bar__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--font-size-sm);
+}
+.filter-bar__group-label {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+/*
+ * ScopeChipRow.
+ */
+.scope-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.scope-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 10px;
+  background: var(--color-surface-raised);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text);
+}
+
+.scope-chip__label {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+}
+
+.scope-chip__value {
+  color: var(--color-text);
+}
+
+.scope-chip--window {
+  background: var(--color-surface-sunken);
+}
+
+.scope-chip--team {
+  background: var(--color-brand-subtle);
+  border-color: var(--color-brand);
+  color: var(--color-brand);
+}
+
+.scope-chip-row--loading .scope-chip {
+  background: var(--color-surface-raised);
+}

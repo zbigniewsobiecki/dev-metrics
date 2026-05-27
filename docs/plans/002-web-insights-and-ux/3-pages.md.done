@@ -1,0 +1,279 @@
+---
+id: 002
+slug: web-insights-and-ux
+plan: 3
+plan_slug: pages
+level: plan
+parent_spec: docs/specs/002-web-insights-and-ux.md
+depends_on: [1-backend.md, 2-shared-ui.md]
+status: done
+---
+
+# 002/3: New pages (Pipelines, Sprints) + page enhancements + drill-through + anti-pattern audit
+
+> Part 3 of 3 in the 002-web-insights-and-ux plan. See [parent spec](../../specs/002-web-insights-and-ux.md).
+
+## Summary
+
+The user-visible payoff. Adds two new top-level pages — `Pipelines` (CI health) and `Sprints` (say-do ratio + scope-change decomposition). Enhances four existing pages — Flow gets CFD + per-column time-in-status + cycle-time-by-type small multiples; Outliers gets the status-hop fifth category; Review Health gets the review-iterations boxplot; PR Cycle gets the force-push panel. Wires drill-through links on every count, list row, per-repo, per-sprint, and per-issue-type entry. Runs the full anti-pattern audit (Spec AC #16). Updates `README.md` and writes the final CHANGELOG entry.
+
+After this plan ships, every spec AC is fully satisfied. The dashboard now presents 6 categories of new insights derived from already-captured data, plus the UX upgrades from plan 2 are wired everywhere.
+
+**Components delivered:**
+- New pages: `web/src/pages/Pipelines.tsx`, `web/src/pages/Sprints.tsx`
+- Page enhancements: `web/src/pages/Flow.tsx` (CFD + time-in-status + cycle-by-type), `web/src/pages/Outliers.tsx` (status-hop category), `web/src/pages/ReviewHealth.tsx` (review iterations), `web/src/pages/PrCycle.tsx` (force-push panel), `web/src/pages/Overview.tsx` (drill-through on per-repo table)
+- A board selector inside Flow page (toggles which Jira board's CFD/time-in-status to render)
+- Drill-through link wiring across Outliers, Bottlenecks, Sprints, Pipelines, and Per-Repo Overview tables
+- Empty-state wiring on the new pages (and any existing card not yet covered by plan 2)
+- Trend sparklines on the new distributional cards (CI pass rate, cycle-by-type per type, sprint say-do summary)
+- Updated `web/src/App.tsx` — nav links + routes for `/pipelines` and `/sprints`
+- Anti-pattern audit pass (Spec AC #16) + audit checklist captured in `docs/anti-patterns.md`'s reference reading or as an ad-hoc verification log
+- `README.md` refresh (feature list / screenshot section)
+- Final `CHANGELOG.md` entry for the spec landing
+
+**Deferred to a later spec:**
+- Per-engineer aggregates (anti-pattern; never)
+- File-level hotspots (deferred per spec Out of Scope)
+- Incident-tool integration for CFR (deferred per spec Out of Scope)
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC #1 (sparklines) — **partial → completes**: the remaining sparkline wiring on new pages (CI pass rate, cycle-by-type per type, sprint say-do summary) lands here.
+- Spec AC #2 (cycle-by-type) — **full**: Flow page renders one boxplot per top-N type as small multiples; the previous aggregate cycle-time block is removed.
+- Spec AC #3 (CFD) — **full**: stacked area chart + board selector on Flow page; prereq-warning component when board has no column config.
+- Spec AC #4 (time-in-status) — **full**: per-column boxplot grid alongside CFD on Flow page.
+- Spec AC #5 (status-hop outliers) — **full**: Outliers page renders the fifth category from `OutliersResult.ticketHops`; rows link to issue detail.
+- Spec AC #6 (Pipelines page) — **full**: new `/pipelines` page renders pass/fail/cancelled stacked bar, duration boxplot, flaky-SHA list with drill-through to PR detail or commit URL.
+- Spec AC #7 (Sprints page) — **full**: new `/sprints` page renders the historical sprint table + summary card.
+- Spec AC #8 (review iterations) — **full**: Review Health page renders the iterations boxplot.
+- Spec AC #9 (force-push count) — **full**: PR Cycle page renders the force-push distribution panel beside Pickup Time.
+- Spec AC #12 (drill-through) — **full**: every count and row on Outliers, Bottlenecks, Sprints, Pipelines, Per-Repo Overview links through.
+- Spec AC #15 (empty-state messages) — **full**: every metric that can return zero data renders a guided EmptyState (new pages added by this plan + any leftover from plan 2).
+- Spec AC #16 (anti-pattern audit) — **full**: explicit audit task + verification log.
+
+---
+
+## Depends On
+
+- Plan 1 (`backend`) — provides `/api/metrics/{cfd,time-in-status,pipelines,sprints,review-iterations,force-push,cycle-time-by-type,trend}`, populated `OutliersResult.ticketHops`, and `meta.space` on every metric envelope.
+- Plan 2 (`shared-ui`) — provides `Boxplot`, `NBadge`, `SpaceBadge`, `TrendSparkline`, `ScopeSummaryHeader`, `EmptyState`, and the updated `MetricCard`.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Pipelines page (new)
+
+**Tests first** (`web/src/pages/Pipelines.test.tsx`):
+- `renders pass / failure / cancelled stacked bar with the API-supplied counts`.
+- `renders Boxplot for duration distribution`.
+- `renders flaky-SHA list with one row per flaky SHA, each linking to a PR detail or repo URL`.
+- `renders EmptyState when API returns total=0`.
+- `renders TrendSparkline for ci_pass_rate`.
+- `renders SpaceBadge for the page-level metric meta`.
+
+**Implementation** (`web/src/pages/Pipelines.tsx`):
+- `useQuery` against `/api/metrics/pipelines`.
+- One MetricCard per sub-view (counts, duration, flaky list).
+- Flaky-SHA rows wrap each entry in a `<Link>` to `/pulls/<id>` if a matching PR exists, else fall back to `https://github.com/<repo>/commit/<sha>`.
+
+### 2. Sprints page (new)
+
+**Tests first** (`web/src/pages/Sprints.test.tsx`):
+- `renders summary card with median say-do ratio + NBadge sized by visible-sprint count`.
+- `renders one row per closed sprint with name, dates, committed, completed, ratio, scope-change breakdown`.
+- `rows whose prereq.ok is false render "—" for ratio with a hover-explanation`.
+- `clicking a sprint row opens IssueDetail-style view filtered to that sprint`.
+- `renders EmptyState when no closed sprints in scope`.
+
+**Implementation** (`web/src/pages/Sprints.tsx`):
+- `useQuery` against `/api/metrics/sprints`.
+- Summary card uses MetricCard with NBadge showing `summary.n`.
+- Row click opens a sprint-scoped issue list (route reuses the existing IssueDetail component or a tiny new "sprint detail" view filtered by sprint id).
+
+### 3. Flow page enhancement (CFD + time-in-status + cycle-by-type)
+
+**Tests first** (`web/src/pages/Flow.test.tsx` — extend):
+- `board selector lists ingested boards from /api/metrics/cfd response or a /api/boards endpoint`. (If a board endpoint doesn't exist, the CFD response carries the board metadata.)
+- `CFD stacked area chart renders one band per column`.
+- `time-in-status grid renders one Boxplot per column`.
+- `cycle-time small multiples render one Boxplot per top-N issue type`.
+- `the previous aggregate cycle-time card is no longer rendered`.
+- `CFD shows prereq warning when no board config exists`.
+- `time-in-status shows prereq warning when no board config exists`.
+
+**Implementation** (`web/src/pages/Flow.tsx`):
+- Board selector component (small dropdown above the CFD).
+- New layout: existing throughput / WIP / distribution stay; aggregate cycle-time card removed; below those, render CFD + time-in-status grid; below those, render cycle-by-type small multiples.
+- Each new chart wrapped in MetricCard with appropriate metric meta + TrendSparkline (where the metric is distributional).
+
+### 4. Outliers page enhancement (status-hops)
+
+**Tests first** (`web/src/pages/Outliers.test.tsx` — extend or new):
+- `renders fifth category "Status-Hop Outliers" with rows from result.ticketHops`.
+- `each row links to /issues/<key>`.
+
+**Implementation** (`web/src/pages/Outliers.tsx`):
+- Add a new section below the existing four categories. Each row renders the issue key + project + metric value + kind=hops.
+
+### 5. Review Health page enhancement (review iterations)
+
+**Tests first** (`web/src/pages/ReviewHealth.test.tsx` — extend):
+- `renders Review Iterations boxplot fed from /api/metrics/review-iterations`.
+- `MetricCard carries SpaceBadge + NBadge + TrendSparkline`.
+
+**Implementation** (`web/src/pages/ReviewHealth.tsx`):
+- Add one MetricCard for the new metric, fed by a separate `useQuery`.
+
+### 6. PR Cycle page enhancement (force-push panel)
+
+**Tests first** (`web/src/pages/PrCycle.test.tsx` — extend):
+- `renders Force-Push Count boxplot fed from /api/metrics/force-push, beside Pickup Time`.
+- `hover-help text matches the spec wording ("rebase pain / re-work")`.
+
+**Implementation** (`web/src/pages/PrCycle.tsx`):
+- Add one MetricCard for force-push, positioned in the layout next to Pickup Time.
+
+### 7. Overview page drill-through
+
+**Tests first** (`web/src/pages/Overview.test.tsx` — extend):
+- `each per-repo row links to a filtered scope view (sets the `repos` filter to that one repo and navigates to /pr-cycle as the canonical drilldown target)`.
+
+**Implementation** (`web/src/pages/Overview.tsx`):
+- Wrap repo cells in `<Link>` that updates the filter via the existing `useFilters` hook then routes.
+
+### 8. Bottlenecks + Sprints + Pipelines drill-through
+
+**Tests first** (cross-page):
+- Bottlenecks: each stale-PR row links to `/pulls/<id>`; each reviewer-load entry remains non-clickable (operational triage convention; we link the PRs not the people).
+- Sprints: each sprint row click opens the sprint-scoped issue view.
+- Pipelines: each flaky-SHA row links to `/pulls/<id>` if known, else commit URL.
+
+**Implementation**:
+- Wrap relevant rows / cells in `<Link>` components. No anti-pattern violation — we never link to a person, only to PRs / issues / sprints.
+
+### 9. App shell — nav + routes
+
+**Tests first** (`web/src/App.test.tsx` — extend):
+- `nav contains Pipelines and Sprints links`.
+- `/pipelines route renders the Pipelines page; /sprints renders Sprints`.
+
+**Implementation** (`web/src/App.tsx`):
+- Add two `<NavLink>`s after Hotspots, before Identity (or wherever fits).
+- Add two `<Route>`s.
+
+### 10. Empty-state pass on new pages
+
+**Implementation**:
+- Pipelines: when API returns total=0, render `<EmptyState headline="No workflow runs in scope" reason="…" docsHref="docs/sync.md#workflow-runs" />`.
+- Sprints: when no closed sprints, render an EmptyState pointing at `docs/sync.md#sprints`.
+
+### 11. Anti-pattern audit (Spec AC #16)
+
+**Implementation** (verification log; not code):
+- Grep `web/src/` for: `mean(`, `avg(`, any per-engineer rendering, any per-person ranking. Fail loudly if found.
+- Grep `src/metrics/` for any new field named `mean`. Fail loudly.
+- Walk every new MetricCard: confirm `meta.prereq` is checked before rendering a number; confirm proxy badges render where applicable.
+- Capture results inline in the PR description (or in a one-paragraph "Audit log" appended to `docs/anti-patterns.md`).
+
+### 12. README + CHANGELOG
+
+**Implementation** (`README.md`):
+- Update feature-list section to mention CFD, Pipelines, Sprints, SPACE-dimension framing, n-badge convention.
+- If screenshots exist, replace at least one with a current Boxplot rendering.
+
+`CHANGELOG.md`:
+- Entry for plan 3 / spec landing summarising new pages + page enhancements + drill-through + anti-pattern audit pass.
+
+---
+
+## Test Plan
+
+### Unit / page tests
+- [ ] `Pipelines.test.tsx` (~6 tests)
+- [ ] `Sprints.test.tsx` (~5 tests)
+- [ ] `Flow.test.tsx` extension — CFD + time-in-status + cycle-by-type (~7 tests)
+- [ ] `Outliers.test.tsx` extension — status-hops fifth category (~2 tests)
+- [ ] `ReviewHealth.test.tsx` extension — review iterations panel (~2 tests)
+- [ ] `PrCycle.test.tsx` extension — force-push panel (~2 tests)
+- [ ] `Overview.test.tsx` extension — per-repo drill-through (~1 test)
+- [ ] `Bottlenecks.test.tsx` extension — stale PR drill-through; reviewer-load remains non-clickable (~2 tests)
+- [ ] `App.test.tsx` extension — Pipelines + Sprints nav + routes (~2 tests)
+
+### Acceptance tests
+- [ ] All per-plan ACs below.
+
+### Anti-pattern audit
+- [ ] Grep sweep documented in plan task 11; verification log in PR description.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. New `/pipelines` route renders the Pipelines page; nav link visible (Spec AC #6).
+2. New `/sprints` route renders the Sprints page; nav link visible (Spec AC #7).
+3. Flow page renders a CFD stacked area chart + board selector + per-column time-in-status grid (Spec ACs #3, #4).
+4. Flow page renders cycle-time small multiples per top-N issue type; the previous aggregate cycle-time card is removed (Spec AC #2).
+5. Outliers page renders the fifth Status-Hop category with row drill-through to issue detail (Spec AC #5).
+6. Review Health page renders the Review Iterations boxplot with NBadge + SpaceBadge + TrendSparkline (Spec AC #8).
+7. PR Cycle page renders the force-push panel beside Pickup Time, with hover-help (Spec AC #9).
+8. Overview per-repo rows are clickable and navigate to a filtered scope view (Spec AC #12).
+9. Bottlenecks stale-PR rows link to PR detail; reviewer-load entries remain non-clickable (operational-triage anti-pattern compliance + Spec AC #12).
+10. Sprints rows link to a sprint-scoped issue view; Pipelines flaky-SHA rows link to PR detail or commit URL (Spec AC #12).
+11. Empty-state messages render on Pipelines (zero workflow runs), Sprints (zero closed sprints), and any other empty case identified during the audit (Spec AC #15).
+12. Trend sparklines render on the remaining distributional cards from Spec AC #1 not yet wired in plan 2 (CI pass rate, cycle-by-type per type, sprint say-do summary).
+13. Anti-pattern audit (Spec AC #16) passes: grep sweep clean; no new view exposes per-engineer ranking; no chart renders a lone arithmetic mean; every new metric declares prereqs / proxy where applicable.
+14. All new and modified UI code has corresponding tests.
+15. `pnpm typecheck` passes.
+16. `pnpm test` passes.
+17. `pnpm lint` passes.
+18. README updated; CHANGELOG carries the spec-landing entry.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `README.md` | Refresh feature list to mention CFD, Pipelines, Sprints, SPACE-dimension framing, n-badge convention; replace one screenshot if present. |
+| `docs/anti-patterns.md` | Append a one-paragraph audit log noting the date the spec-002 audit ran clean (or capture in PR description). |
+| `CHANGELOG.md` | Final entry summarising the spec landing. |
+
+---
+
+## Out of Scope (this plan)
+
+- Per-engineer rankings, scoring, or sorting (anti-pattern; never).
+- File-level hotspots (deferred per spec Out of Scope).
+- Incident-tool integration for CFR (deferred per spec Out of Scope).
+- Bootstrap CIs (deferred per spec Out of Scope; n-badge stands in).
+- Bottlenecks beyond drill-through (no trend lines on triage views per Strategic Decision #1).
+- Hotspots beyond drill-through (v1 stays repo-level).
+- Real-time / streaming dashboard updates (deferred per spec Out of Scope).
+- Dedicated `/trends` route (deferred per spec Out of Scope; sparklines live on cards).
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 (/pipelines route + nav)
+- [x] AC #2 (/sprints route + nav)
+- [x] AC #3 (Flow CFD + board selector + time-in-status grid)
+- [x] AC #4 (cycle-time small multiples replaces aggregate)
+- [x] AC #5 (Outliers status-hop fifth category with drill-through)
+- [x] AC #6 (Review Iterations boxplot with NBadge + SpaceBadge + TrendSparkline)
+- [x] AC #7 (PR Cycle force-push panel with hover-help)
+- [x] AC #8 (Overview per-repo drill-through)
+- [x] AC #9 (Bottlenecks stale-PR drill-through preserved; reviewer-load non-clickable)
+- [x] AC #10 (Sprints + Pipelines row drill-through)
+- [x] AC #11 (EmptyState on Pipelines + Sprints)
+- [x] AC #12 (sparklines on ci_pass_rate + sprint_say_do_ratio + per-type cycle)
+- [x] AC #13 (anti-pattern audit clean — logged in anti-patterns.md)
+- [x] AC #14 (68 web tests; full new code covered)
+- [x] AC #15 (pnpm typecheck green)
+- [x] AC #16 (pnpm test green: 207 server + 68 web = 275)
+- [x] AC #17 (pnpm lint clean — pre-existing format errors auto-fixed)
+- [x] AC #18 (README + CHANGELOG updated)

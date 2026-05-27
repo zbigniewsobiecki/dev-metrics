@@ -1,0 +1,243 @@
+/*
+ * Chart primitive styles — tooltip, legend, axis tick container.
+ * Consumed by web/src/charts/* components. Tokens drive every colour;
+ * no raw hex anywhere.
+ */
+
+.chart-root {
+  /* Reveal opacity is applied inline via the useChartReveal hook. */
+  width: 100%;
+}
+
+.chart-tooltip {
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px -2px var(--color-overlay);
+  padding: 8px 10px;
+  font-size: var(--font-size-sm);
+  min-width: 160px;
+}
+
+.chart-tooltip__label {
+  font-family: var(--font-mono);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.chart-tooltip__rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chart-tooltip__row {
+  display: grid;
+  grid-template-columns: 10px 1fr auto auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.chart-tooltip__swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.chart-tooltip__name {
+  color: var(--color-text-muted);
+}
+
+.chart-tooltip__value {
+  color: var(--color-text);
+  font-weight: var(--font-weight-medium);
+  text-align: right;
+}
+
+.chart-tooltip__percentile {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-subtle);
+  background: var(--color-surface-sunken);
+  padding: 1px 4px;
+  border-radius: 2px;
+}
+
+.chart-tooltip__n {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+}
+
+.chart-legend {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: var(--font-size-sm);
+}
+
+.chart-legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-muted);
+}
+
+.chart-legend__swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.chart-legend__label {
+  color: var(--color-text);
+}
+
+.stage-time-bar {
+  display: flex;
+  flex-direction: column;
+}
+.stage-time-bar__row {
+  border-bottom: 1px dashed var(--color-border);
+}
+.stage-time-bar__row:last-child {
+  border-bottom: none;
+}
+.stage-time-bar__label {
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stage-time-bar__row.is-bottleneck .stage-time-bar__label {
+  color: var(--color-brand);
+}
+.stage-time-bar__row.is-empty .stage-time-bar__label {
+  color: var(--color-text-muted);
+}
+.stage-time-bar__track {
+  display: flex;
+  align-items: center;
+}
+.stage-time-bar__value {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.stage-time-bar__value-main {
+  font-size: var(--font-size-md);
+  color: var(--color-text);
+  font-weight: var(--font-weight-medium);
+}
+.stage-time-bar__row.is-bottleneck .stage-time-bar__value-main {
+  color: var(--color-brand);
+}
+.stage-time-bar__value-sub {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  margin-top: 2px;
+}
+.stage-time-bar__distribution {
+  padding: 4px 0 12px;
+  opacity: 0.85;
+}
+
+/* Terminal + backlog rows — striped bar + muted label + small tag */
+.stage-time-bar__row.is-terminal .stage-time-bar__bar,
+.stage-time-bar__row.is-backlog .stage-time-bar__bar {
+  background-image: repeating-linear-gradient(
+    45deg,
+    var(--color-text-muted) 0,
+    var(--color-text-muted) 4px,
+    transparent 4px,
+    transparent 8px
+  );
+  background-color: transparent;
+}
+.stage-time-bar__row.is-terminal .stage-time-bar__label,
+.stage-time-bar__row.is-backlog .stage-time-bar__label {
+  color: var(--color-text-muted);
+}
+.stage-time-bar__row.is-terminal .stage-time-bar__value-main,
+.stage-time-bar__row.is-backlog .stage-time-bar__value-main {
+  color: var(--color-text-muted);
+  font-weight: var(--font-weight-regular);
+}
+/* Gate rows — warn-tinted label so they visually cluster apart from active work. */
+.stage-time-bar__row.is-gate .stage-time-bar__label {
+  color: var(--color-warn);
+}
+/* Unknown-role rows — dashed bar + muted styling, nudge user to configure. */
+.stage-time-bar__row.is-unknown .stage-time-bar__bar {
+  background: transparent;
+  border: 1px dashed var(--color-text-muted);
+}
+
+.stage-time-bar__tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+.stage-time-bar__tag--gate {
+  color: var(--color-warn);
+  border-color: var(--color-warn);
+}
+.stage-time-bar__tag--unknown {
+  color: var(--color-text-muted);
+  font-weight: var(--font-weight-bold);
+}
+
+.stage-time-bar__nudge {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+.stage-time-bar__nudge code {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--color-text);
+}
+
+/* Low-n confidence hint — amber value-sub line (not the main number). */
+.stage-time-bar__row.is-low-n .stage-time-bar__value-sub {
+  color: var(--color-warn);
+}
+
+/* Scale ruler — muted tick labels across the track column. */
+.stage-time-bar__ruler {
+  border-bottom: 1px dashed var(--color-border);
+}
+.stage-time-bar__ruler-tick {
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}

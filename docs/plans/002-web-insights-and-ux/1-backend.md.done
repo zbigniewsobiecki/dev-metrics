@@ -1,0 +1,315 @@
+---
+id: 002
+slug: web-insights-and-ux
+plan: 1
+plan_slug: backend
+level: plan
+parent_spec: docs/specs/002-web-insights-and-ux.md
+depends_on: []
+status: done
+---
+
+# 002/1: Backend — new metric computations, trend helper, registry SPACE field, API routes
+
+> Part 1 of 3 in the 002-web-insights-and-ux plan. See [parent spec](../../specs/002-web-insights-and-ux.md).
+
+## Summary
+
+Adds every backend metric this spec requires — Cumulative Flow Diagram, time-in-status, status-hop outliers, CI Pipelines (pass/fail/duration/flaky-SHA), Sprint say-do ratio, PR review iterations, force-push count, cycle-time segmented by issue type — plus a generic on-demand trend helper and a single new HTTP endpoint family for trend queries. Adds a `space` field to every entry in the metric registry so the UI can render SPACE-dimension badges. Adds a small `/api/scope-summary` route that returns the counts the new scope-summary header will display, computed in one DB pass.
+
+Every new compute function is curl-testable in isolation. No UI work in this plan — every existing route returns its current shape verbatim (Spec AC #17), so existing UI continues to work unchanged. The new APIs are additive.
+
+**Components delivered:**
+- New compute modules under `src/metrics/` and their tests
+- Updated `src/metrics/registry.ts` (SPACE field; new metric meta entries)
+- Updated `src/server/app.ts` (new routes via existing `metricRoute` helper)
+- Updated `src/server/filters.ts` and `src/metrics/scope.ts` (board selector + top-N facet)
+- Wire status-hops into the existing `computeOutliers` (`OutliersResult.ticketHops` is currently always `[]`)
+- New `/api/metrics/{id}/trend` route + supporting helper
+- New `/api/scope-summary` route
+- New entries in `docs/metrics.md`; architecture / sync notes; CHANGELOG entry for plan 1
+
+**Deferred to later plans in this spec:**
+- All UI components (Boxplot, NBadge, SpaceBadge, TrendSparkline, ScopeSummaryHeader, EmptyState) → plan 2
+- Page wiring, new pages, drill-through, anti-pattern audit → plan 3
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC #1 (sparklines) — **partial**: provides the trend API endpoint; UI sparkline + per-card wiring lands in plans 2/3.
+- Spec AC #2 (cycle-by-type) — **partial**: provides `computeCycleTimeByType`; Flow page small multiples land in plan 3.
+- Spec AC #3 (CFD) — **partial**: provides `computeCfd` + route; CFD chart lands in plan 3.
+- Spec AC #4 (time-in-status) — **partial**: provides `computeTimeInStatus` + route; grid renders in plan 3.
+- Spec AC #5 (status-hop outliers) — **partial**: populates `OutliersResult.ticketHops`; UI list lands in plan 3.
+- Spec AC #6 (Pipelines) — **partial**: provides `computeCiPipelines` + route; page lands in plan 3.
+- Spec AC #7 (Sprints) — **partial**: provides `computeSprints` + route; page lands in plan 3.
+- Spec AC #8 (review iterations) — **partial**: provides `computeReviewIterations` + route; UI panel lands in plan 3.
+- Spec AC #9 (force-push count) — **partial**: provides `computeForcePush` + route; UI panel lands in plan 3.
+- Spec AC #14 (SPACE badges) — **partial**: registry gets the `space` field on every metric meta; UI badge component + integration lands in plan 2.
+- Spec AC #17 (API back-compat) — **full**: every existing endpoint returns its existing shape; new fields are additive; new routes are additive.
+
+---
+
+## Depends On
+
+- Nothing in this spec. Targets the codebase as it stands at the spec's parent commit.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Registry SPACE-dimension field
+
+**Tests first** (`src/metrics/registry.test.ts`):
+- `every metric meta has a non-empty space dimension array` — iterate `Object.values(METRICS)`; expect `meta.space.length >= 1`.
+- `space dimensions use only canonical letters` — assert `meta.space.every(d => ['S','P','A','C','E'].includes(d))`.
+
+**Implementation** (`src/metrics/registry.ts`):
+- Add `export type SpaceDimension = 'S' | 'P' | 'A' | 'C' | 'E';`
+- Extend `MetricMeta` interface with `space: SpaceDimension[]`.
+- Annotate every existing entry. Suggested mappings (final values are the implementer's call after consulting `docs/metrics.md`):
+  - `dora_df` → `['P','E']` (Performance, Efficiency)
+  - `dora_lt` → `['E']`
+  - `dora_cfr` → `['P']`
+  - `dora_mttr` → `['E']`
+  - `pr_cycle_coding`, `pr_cycle_pickup`, `pr_cycle_review`, `pr_cycle_merge` → `['E']`
+  - `flow_throughput` → `['A','E']` (Activity, Efficiency)
+  - `flow_wip` → `['E']`
+  - `flow_efficiency` → `['E']`
+  - `flow_distribution` → `['A']`
+  - `review_coverage`, `review_depth_comments`, `review_depth_reviewers` → `['C','E']`
+  - `review_requested_changes_rate` → `['C']`
+  - `reopen_rate`, `revert_rate` → `['P']`
+  - `outlier_*` → `['E']`
+  - `bottleneck_*` → `['E']` (operational triage; Efficiency)
+  - `hotspot_churn_complexity` → `['A']`
+- Also add new entries: `flow_cfd`, `flow_time_in_status`, `flow_cycle_time_by_type`, `outlier_ticket_hops`, `ci_pass_rate`, `ci_duration`, `ci_flaky_shas`, `sprint_say_do_ratio`, `sprint_scope_change`, `pr_review_iterations`, `pr_force_push_count` — each with definition, formula, prerequisites if any, proxy (n/a here), and SPACE.
+
+### 2. Generic trend helper + route
+
+**Tests first** (`src/metrics/trend.test.ts`):
+- `weekBuckets returns N consecutive 7-day windows ending at scope.to (or now())` — assert array length, contiguous starts.
+- `computeTrend invokes inner metricFn once per bucket with narrowed scope.from/to` — pass a spy `metricFn`, assert call count + each invocation's window.
+- `computeTrend extracts the requested value via the supplied selector` — pass selector returning a fixed numeric field; assert returned series matches.
+
+**Implementation** (`src/metrics/trend.ts`):
+- `export function weekBuckets(scope: MetricScope, weeks: number): Array<{ from: string; to: string; weekStart: string }>` — returns rolling windows ending at the scope's upper bound (or now), each 7 days, total `weeks` buckets.
+- `export async function computeTrend<T>(db: Db, scope: MetricScope, weeks: number, metricFn: (db: Db, narrowed: MetricScope) => Promise<T>, selector: (r: T) => number | null): Promise<Array<{ weekStart: string; value: number | null }>>` — runs `metricFn` per bucket, calls `selector`, returns the series.
+
+**Route** (`src/server/app.ts`):
+- New endpoint `GET /api/metrics/trend?metric=<id>&weeks=12&percentile=p50` — dispatches by metric id to the appropriate compute function with appropriate selector. The metric→(fn, selector) map lives next to the route handler in `app.ts` to keep routing local.
+- Tests in `src/server/app.test.ts` (new test file) — assert the route returns a series for each supported metric id; returns 400 for unknown metric id; respects `weeks` param.
+
+### 3. Scope-summary route
+
+**Tests first** (`src/server/app.test.ts`):
+- `GET /api/scope-summary returns prCount, issueCount, workflowRunCount, repoCount, jiraProjectCount, windowFrom, windowTo, team` — assert shape with seeded test DB.
+
+**Implementation** (`src/metrics/scope-summary.ts`):
+- `export async function computeScopeSummary(db, scope) → { prs, issues, workflowRuns, repos, jiraProjects, team, from, to }` — single-pass count queries narrowed by scope filters.
+- Route registered in `src/server/app.ts` (does NOT use `metricRoute` helper — different envelope shape).
+
+### 4. CFD compute + route
+
+**Tests first** (`src/metrics/cfd.test.ts`):
+- `prereq is false when board has no jira_board_columns rows` — seed a board with no columns; expect prereq.ok=false, helpful reason.
+- `daily WIP buckets count issues in each column at the bucket day` — seed issues with status changelog; expect computed bucket counts match hand-rolled expected.
+- `the column ordering matches jira_board_columns.ordinal` — seed multiple columns out of order; expect output keys ordered correctly.
+
+**Implementation** (`src/metrics/cfd.ts`):
+- `export interface CfdResult { columns: Array<{ ordinal: number; name: string; statusIds: string[] }>; buckets: Array<{ day: string; counts: Record<string, number> }>; prereq: { ok: boolean; reason?: string }; n: number }`
+- `export async function computeCfd(db: Db, scope: MetricScope, boardId: number): Promise<CfdResult>` — joins `jira_board_columns` (resolves status IDs per column), walks each day in scope window, counts issues whose most-recent status-as-of-day belongs to each column. Uses `jira_issue_changelog` field=status to reconstruct historical status. Bucket granularity = day if window ≤ 60 days, else week (auto).
+- Adds `boardId?: number` to `MetricScope` and `parseFilters` accepts a `boardId` query param.
+- Route: `GET /api/metrics/cfd?boardId=<id>` (registered alongside other metric routes in `app.ts`).
+
+### 5. Time-in-status compute + route
+
+**Tests first** (`src/metrics/time-in-status.test.ts`):
+- `prereq false when board has no columns` — same as CFD.
+- `per-column distribution of dwell times computed correctly` — seed issues with two transitions each (enter column A → leave column A); assert distribution percentiles for column A.
+- `still-open dwell time is window-truncated, not absent` — seed an issue still in column A at scope.to; assert it contributes (now − enter) to the column A distribution.
+
+**Implementation** (`src/metrics/time-in-status.ts`):
+- `export interface TimeInStatusResult { perColumn: Array<{ column: string; ordinal: number; dist: Distribution; n: number }>; prereq: { ok: boolean; reason?: string } }`
+- `export async function computeTimeInStatus(db: Db, scope: MetricScope, boardId: number): Promise<TimeInStatusResult>`
+- Route: `GET /api/metrics/time-in-status?boardId=<id>`.
+
+### 6. Status-hop outliers — wire into existing Outliers
+
+**Tests first** (`src/metrics/outliers.test.ts` — extend existing):
+- `ticketHops surfaces issues whose status-transition count > P95 of their issuetype cohort` — seed mixed issues; assert outlier shortlist matches.
+
+**Implementation** (`src/metrics/outliers.ts`):
+- New helper `async function computeStatusHopOutliers(db, scope, teamIds): Promise<OutlierTicket[]>` — counts changelog status transitions per issue, computes P95 per issuetype cohort, surfaces issues exceeding it.
+- Replaces the `ticketHops: []` placeholder in `computeOutliers` with the real computation.
+- Each entry's `kind` is `'hops'` (existing union already includes `'hops'`).
+
+### 7. CI Pipelines compute + routes
+
+**Tests first** (`src/metrics/ci-pipelines.test.ts`):
+- `counts split workflow runs by conclusion` — seed runs with mixed conclusions; assert counts.
+- `flakyShas surfaces SHAs producing both success and failure across run_attempt` — seed two runs with same head_sha, different conclusions; assert it appears.
+- `duration distribution computed from run_started_at to updated_at when both present` — seed runs with timing; assert percentiles.
+- `team filter narrows by triggering_actor_id` — seed runs by different actors; team filter restricts.
+- `repo filter narrows correctly` — standard scope filter test.
+
+**Implementation** (`src/metrics/ci-pipelines.ts`):
+- `export interface CiPipelinesResult { counts: { success: number; failure: number; cancelled: number; other: number; total: number }; passRate: number | null; duration: Distribution; flakyShas: Array<{ sha: string; repo: string; conclusions: string[]; runIds: number[] }>; n: number }`
+- `export async function computeCiPipelines(db: Db, scope: MetricScope): Promise<CiPipelinesResult>`
+- Route: `GET /api/metrics/pipelines` (single endpoint returns all four sub-views: pass-rate, duration distribution, flaky-SHA list, raw counts).
+
+### 8. Sprint say-do + scope-change compute + route
+
+**Tests first** (`src/metrics/sprints.test.ts`):
+- `committed-at-start = issues with Sprint=this-sprint changelog event before sprint.startDate` — seed sprints + changelog; assert.
+- `completed-at-end = issues in committed set whose statusCategory=done at sprint.endDate` — seed; assert.
+- `sayDoRatio = completed / committed (clamped to [0,1])` — assert.
+- `scopeChange.added = committed-after-start; .removed = removed-after-start; .reEstimated = storyPoints changed mid-sprint` — assert each piece.
+- `summary.medianRatio across visible sprints` — assert percentile-style aggregation (not mean).
+
+**Implementation** (`src/metrics/sprints.ts`):
+- `export interface SprintRow { id: number; name: string; state: string; startDate: string | null; endDate: string | null; committed: number; completed: number; sayDoRatio: number | null; scopeChange: { added: number; removed: number; reEstimated: number }; prereq: { ok: boolean; reason?: string } }`
+- `export interface SprintsResult { sprints: SprintRow[]; summary: { medianRatio: number | null; n: number } }`
+- `export async function computeSprints(db: Db, scope: MetricScope): Promise<SprintsResult>` — only includes closed sprints whose endDate falls within scope window. Where Sprint changelog history is incomplete, the row is included with `prereq.ok=false` so plan 3 can render `—` and a hover-explanation.
+- Route: `GET /api/metrics/sprints`.
+
+### 9. PR review iterations compute + route
+
+**Tests first** (`src/metrics/review-iterations.test.ts`):
+- `iteration count = number of CHANGES_REQUESTED → next-non-author-review cycles` — seed PR with three rounds; assert iteration count = 3.
+- `non-merged PRs excluded` — seed open PR; assert n unchanged.
+- `team filter narrows by PR author` — standard.
+
+**Implementation** (`src/metrics/review-iterations.ts`):
+- `export interface ReviewIterationsResult { dist: Distribution; n: number }`
+- `export async function computeReviewIterations(db: Db, scope: MetricScope): Promise<ReviewIterationsResult>` — for each merged PR in scope, counts CHANGES_REQUESTED rounds in `gh_reviews`.
+- Route: `GET /api/metrics/review-iterations`.
+
+### 10. Force-push count compute + route
+
+**Tests first** (`src/metrics/force-push.test.ts`):
+- `count per PR = number of head_ref_force_pushed events` — seed events; assert.
+- `merged-in-window scope` — standard scope test.
+
+**Implementation** (`src/metrics/force-push.ts`):
+- `export interface ForcePushResult { dist: Distribution; n: number }`
+- `export async function computeForcePush(db: Db, scope: MetricScope): Promise<ForcePushResult>` — counts `gh_timeline_events.event = 'head_ref_force_pushed'` per PR in scope; reports distribution.
+- Route: `GET /api/metrics/force-push`.
+
+### 11. Cycle-time-by-type compute + route
+
+**Tests first** (`src/metrics/cycle-time-by-type.test.ts`):
+- `top-N issue types by cohort size` — seed 6 types with varying counts; expect top-5 returned, ordered by n desc.
+- `each per-type distribution computed independently` — assert percentiles per type.
+- `team filter narrows assignee` — standard.
+
+**Implementation** (`src/metrics/cycle-time-by-type.ts`):
+- `export interface CycleTimeByTypeResult { perType: Array<{ type: string; dist: Distribution; n: number }>; nTotal: number }`
+- `export async function computeCycleTimeByType(db: Db, scope: MetricScope, topN = 5): Promise<CycleTimeByTypeResult>`
+- Route: `GET /api/metrics/cycle-time-by-type`.
+- This metric is intended to *replace* the aggregate cycle-time block of the existing Flow result — but the existing `/api/metrics/flow` route's shape stays unchanged in this plan (Spec AC #17). Plan 3 swaps the UI consumer from the aggregate to this new endpoint.
+
+### 12. Wire all routes + integration
+
+**Tests** (`src/server/app.test.ts` — extend or new file):
+- Each new route returns 200 and the documented envelope on a seeded DB.
+- Each new route logs an error and returns 500 on a deliberately-broken compute.
+
+**Implementation** (`src/server/app.ts`):
+- Register all new routes via `metricRoute` (where the envelope shape allows) or as plain Hono handlers (CFD, time-in-status, sprints — these have non-standard meta envelopes).
+- The trend route dispatches by metric id (a small map at the top of the handler).
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/metrics/registry.test.ts` — every metric has SPACE; canonical letters only (~3 tests)
+- [ ] `src/metrics/trend.test.ts` — week buckets + computeTrend (~5 tests)
+- [ ] `src/metrics/cfd.test.ts` — prereq + bucket counts + ordering (~4 tests)
+- [ ] `src/metrics/time-in-status.test.ts` — prereq + dwell distribution + open-truncate (~3 tests)
+- [ ] `src/metrics/outliers.test.ts` (extend) — ticketHops surfaces correctly (~2 tests)
+- [ ] `src/metrics/ci-pipelines.test.ts` — counts + flaky + duration + filters (~5 tests)
+- [ ] `src/metrics/sprints.test.ts` — committed/completed/ratio/scope-change/summary (~6 tests)
+- [ ] `src/metrics/review-iterations.test.ts` — iteration count + scope (~3 tests)
+- [ ] `src/metrics/force-push.test.ts` — count + scope (~2 tests)
+- [ ] `src/metrics/cycle-time-by-type.test.ts` — top-N + per-type + filter (~3 tests)
+- [ ] `src/metrics/scope-summary.test.ts` — counts shape (~2 tests)
+
+### Integration tests
+- [ ] `src/server/app.test.ts` — each new route end-to-end via in-memory DB (~12 tests)
+
+### Acceptance tests
+- [ ] All per-plan ACs below.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `MetricMeta.space` is non-empty for every entry in the registry; canonical letters only.
+2. New metric meta entries exist for `flow_cfd`, `flow_time_in_status`, `flow_cycle_time_by_type`, `outlier_ticket_hops`, `ci_pass_rate`, `ci_duration`, `ci_flaky_shas`, `sprint_say_do_ratio`, `sprint_scope_change`, `pr_review_iterations`, `pr_force_push_count` — each with definition, formula, prerequisites, and SPACE.
+3. `GET /api/metrics/trend?metric=<id>&weeks=12&percentile=p50` returns a 12-element series for each supported metric id; returns 400 for unknown metric.
+4. `GET /api/scope-summary` returns prs, issues, workflowRuns, repoCount, jiraProjectCount, team, from, to — populated correctly against the seeded test DB.
+5. `GET /api/metrics/cfd?boardId=<id>` returns prereq=false for unconfigured boards; returns daily WIP buckets per column for configured boards.
+6. `GET /api/metrics/time-in-status?boardId=<id>` returns per-column dwell distributions; respects the same prereq.
+7. `OutliersResult.ticketHops` is populated by status-hop outlier computation (no longer always `[]`).
+8. `GET /api/metrics/pipelines` returns `{ counts, passRate, duration, flakyShas, n }` with the documented sub-views computed correctly.
+9. `GET /api/metrics/sprints` returns historical closed sprints with committed/completed/sayDoRatio/scopeChange and an aggregate summary using the median (not mean) say-do ratio.
+10. `GET /api/metrics/review-iterations` returns the distribution of CHANGES_REQUESTED → resubmission cycles per merged PR.
+11. `GET /api/metrics/force-push` returns the distribution of `head_ref_force_pushed` events per PR.
+12. `GET /api/metrics/cycle-time-by-type?topN=5` returns top-N per-type cycle distributions; each independently computed.
+13. Every existing `/api/metrics/*` endpoint returns the same envelope shape it returned before this plan landed (Spec AC #17 — verified by snapshot diff against pre-plan responses on a fixed seed).
+14. All new and modified code has corresponding tests.
+15. `pnpm typecheck` passes.
+16. `pnpm test` passes (existing 146 tests + new tests; expected ~50–70 added).
+17. `pnpm lint` passes.
+18. All documentation listed in this plan's Documentation Impact has been updated.
+
+**Partial-state criterion** (this plan ships dormant API code):
+- New endpoints (`/api/metrics/cfd`, `/api/metrics/time-in-status`, `/api/metrics/pipelines`, `/api/metrics/sprints`, `/api/metrics/review-iterations`, `/api/metrics/force-push`, `/api/metrics/cycle-time-by-type`, `/api/metrics/trend`, `/api/scope-summary`) are reachable and curl-testable in isolation. No UI consumes them yet — that lands in plans 2 and 3.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/metrics.md` | Add catalog entries for the 11 new / lifted-from-v2 metrics listed in Task 1; each gets the canonical (definition, formula, prerequisites, proxy if any, SPACE-dimension) row. |
+| `docs/architecture.md` | Note that trends are computed on-demand via `computeTrend` (no snapshot table), with the rationale lifted from the spec's strategic decision #2. |
+| `docs/sync.md` | Note that sprint say-do ratio depends on the changelog history of `Sprint`-field changes, which is already retained per the existing changelog-history policy. |
+| `CHANGELOG.md` | Entry for plan 1 — new backend metrics + trend API + scope-summary route + SPACE field on registry. |
+
+---
+
+## Out of Scope (this plan)
+
+- Any UI work — components, pages, replacements (plans 2 and 3).
+- Removal or modification of existing route response shapes (Spec AC #17 forbids).
+- Persisting trend snapshots; new tables of any kind.
+- Per-engineer aggregates of any kind (anti-pattern).
+- File-level hotspots; incident-tool integration; OAuth; multi-tenant.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1
+- [x] AC #2
+- [x] AC #3
+- [x] AC #4
+- [x] AC #5
+- [x] AC #6
+- [x] AC #7
+- [x] AC #8
+- [x] AC #9
+- [x] AC #10
+- [x] AC #11
+- [x] AC #12
+- [x] AC #13
+- [x] AC #14
+- [x] AC #15 (typecheck green)
+- [x] AC #16 (203/203 tests pass; +57 new tests)
+- [x] AC #17 (lint completely clean — pre-existing errors fixed too at user request)
+- [x] AC #18 (docs/metrics.md, docs/architecture.md, docs/sync.md, CHANGELOG.md updated)

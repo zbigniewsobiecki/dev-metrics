@@ -1,0 +1,181 @@
+---
+id: 004
+slug: cli-query
+level: spec
+title: Query CLI — operator-friendly terminal + automation surface on top of the metrics API
+created: 2026-04-18
+status: done
+---
+
+# 004: Query CLI — operator-friendly terminal + automation surface on top of the metrics API
+
+## Problem & Motivation
+
+Specs 001 and 002 shipped a 22-route REST API at `localhost:4711` surfacing 36 canonical CHAOSS-aligned metrics. The web UI consumes this API comfortably. The terminal experience does not.
+
+Today, to answer a trivial question like "what was Acme's PR pickup P85 last month?" from a terminal, an operator has to: (1) make sure `dev-metrics serve` is running; (2) hand-assemble the URL (`/api/metrics/pr-cycle?from=...&to=...&jiraProjects=ACME&...`); (3) pipe `curl` output through `jq` using a query they reconstruct every time; and (4) remember which metrics live at which routes, which filters are named what, which routes take `boardId`, and which distribution keys are p50/p85/p95. The friction is high enough that even the author of the tool keeps reopening the HTTP route file to remember route shapes. This spec adds a first-class CLI query surface that removes every one of those steps.
+
+Scope: a **read-only query CLI** that mirrors the HTTP API's metric, drill-through, and meta routes — with operator-friendly defaults (human table in a TTY, JSON on pipe), discoverable metric IDs, filter flags that match the server's filter schema 1:1, and direct-SQLite execution (no `serve` required). The CLI is a terminal + automation tool — not a replacement for the web dashboard.
+
+---
+
+## Goals
+
+1. An operator can pull any of the 36 metrics from the terminal **in one command**, with zero URL assembly, zero `jq`, and no `serve` running.
+2. Every available metric + its filters is discoverable via `dev-metrics list` and `dev-metrics <metric> --help`.
+3. Output is human-readable by default when stdout is a TTY; machine-readable (JSON envelope matching the HTTP response shape) when piped or redirected. Explicit `--json` / `--table` / `--csv` overrides exist.
+4. Filter flags match the server's filter schema 1:1 — no CLI-only flag names to memorise; no risk of CLI↔API drift.
+5. Scripts get stable exit codes: `0` success, `1` unexpected error, `2` misuse (unknown metric, bad flag), `3` prereq missing, `4` DB not initialised / `sync_watermarks` empty.
+6. The CLI computes directly against the local SQLite database using the same compute functions the server uses — no HTTP server required.
+7. Drill-through works: single-command queries for individual PRs and Jira issues, emitting the same envelope as the HTTP drill-through routes.
+8. The n-badge sample-size signal (colour-coded, red <30 / amber 30–100 / green ≥100) and SPACE-dimension annotations from the web UI are preserved in the CLI output — never silently elided.
+9. The anti-pattern stance is preserved: no per-engineer leaderboard verbs ship, ever. Reviewer-load stays gated by the same operational-triage framing it has in the web UI.
+
+---
+
+## Non-goals
+
+- **Not a web-UI replacement.** No charts, no ASCII sparklines, no interactive pager. If you want visuals, open `localhost:4711`.
+- **Not a write surface.** No `dev-metrics set`, no mutations beyond what already exists (`init`, `sync`, `maintenance`, user-mapping PATCH). The query surface is read-only.
+- **Not a scripting DSL.** No filters-as-expression-language (`team=platform AND repo=~be`). CLI flags map to the existing filter schema and stop there.
+- **Not a remote client.** v1 talks to the local SQLite only. It does not dial a remote `serve` instance.
+- **No auth.** Local-first, single-user — no API keys, no OAuth on the CLI side.
+
+---
+
+## Constraints
+
+- **No metric-math duplication.** The CLI must reuse the existing compute functions — no re-implementation of DORA / PR cycle / flow / etc. in the CLI layer.
+- **No query-handler duplication between HTTP and CLI.** The envelope composition (meta assembly, sample-N extraction, prereq propagation, `data` + `meta` shape) lives in **one** shared module. Both the HTTP routes and the CLI commands become thin adapters over it. This is a small refactor — most of the logic is already structured this way; only the envelope-build glue currently sitting inside the HTTP layer needs extracting to a location both sides can import.
+- **One filter schema.** The CLI reuses the existing zod filter schema so CLI flags and HTTP query params never drift.
+- **Stay within `commander`.** No new CLI framework; the existing admin subcommands already use it.
+- **Global `--db` and `--config` honoured.** The CLI's existing global options apply to every new subcommand.
+- **Anti-pattern guardrail.** No engineer leaderboard commands ever.
+- **Small-sample honesty preserved.** The n-badge signal appears inline in table output and as `sampleN` in JSON. Never elided.
+
+---
+
+## User stories / Requirements
+
+As an **operator doing interactive terminal work**, I want to:
+
+- `dev-metrics list` to show me every metric I can query, with category, SPACE dimensions, and a one-liner — in under a screen height.
+- `dev-metrics get <metric>` to print the metric's data in a readable table, defaulting to the last 30 days.
+- `dev-metrics get <metric> --team platform` to scope by team, matching the web UI's team selector.
+- `dev-metrics <metric> --help` to show me the metric's definition, formula, prerequisites, proxy disclosure, SPACE dimensions, and a worked example invocation.
+- `dev-metrics scope` to tell me what's actually in the DB — repos covered, teams seen, date range, row counts.
+- `dev-metrics boards` to list my Jira boards so I can pick one for CFD / time-in-status queries.
+
+As a **script / cron / CI user**, I want to:
+
+- The CLI to emit a stable JSON envelope when stdout is piped — no colour codes, no table chrome, no surprises.
+- Filter flags that mirror the HTTP query params exactly, so docs for the API also document the CLI.
+- Env vars (`DEV_METRICS_FROM`, `DEV_METRICS_TO`, `DEV_METRICS_REPOS`, `DEV_METRICS_JIRA_PROJECTS`, `DEV_METRICS_TEAM`) to override defaults per shell session — explicit flags still win.
+- Distinct exit codes so I can handle "unknown metric" and "prereq missing" differently from "unexpected error".
+- To never be blocked by a missing `serve` process; the CLI opens the DB directly.
+
+As a **drill-through user investigating a single PR / issue**:
+
+- `dev-metrics pr <id>` and `dev-metrics issue <key>` emit the same envelope as the HTTP drill-through routes — pipeable, greppable, jq-friendly.
+
+As a **trend watcher**:
+
+- `dev-metrics trend <metric> [--percentile p50|p75|p85|p95] [--weeks N]` to emit a week-start + value row stream — pipeable into `datamash`, `awk`, or just eyeballed.
+
+---
+
+## Research Notes
+
+- **`gh` CLI** — flat subcommands (`gh pr list`, `gh issue view`), TTY-aware default format (pretty in terminal, TSV when piped), explicit `--json` with field list. Positional IDs. Strong model for the ergonomics we want.
+- **`stripe` CLI** — resource-oriented (`stripe customers list --limit 3`), JSON-default with `--pretty`. Good for automation-first surfaces.
+- **`kubectl`** — `get <resource> [name]`, `-o json|yaml|wide|name`, `--selector`. Uniform but verbose. The nested-noun discipline doesn't fit a surface this small.
+- **`jira-cli` by ankitpokhrel** — `jira issue list --jql "..."`. Closest analog; useful prior art for date-range flags and filter aliases.
+- **Counter-reference: `aws` CLI** — verb-resource nesting so deep that trivial queries become long commands. Explicit anti-pattern.
+- **Counter-reference: `docker` CLI** — forced daemon-socket roundtrip even for trivial ops. We explicitly avoid this by computing direct against SQLite.
+- **Environment-variable override pattern** (`GH_TOKEN`, `STRIPE_API_KEY`) — well-established; we mirror it for per-session defaults.
+- **Relative-date DSL** — `gh` supports `created:>2025-01-01`; `stripe` supports `--period 30d`. We adopt a small `Nd` / `Nw` / `Nm` shorthand alongside ISO8601.
+
+---
+
+## Open Source Decisions
+
+| Tool | Solves | Decision | Reason |
+|------|--------|----------|--------|
+| [commander](https://github.com/tj/commander.js) (already used) | Subcommand + option parsing | **Use (existing)** | Covers positional args, subcommands, and env-var-backed defaults. Switching frameworks is pure churn. |
+| [chalk](https://github.com/chalk/chalk) | ANSI colour for TTY | **Use** | Smallest, widely trusted. No-op in non-TTY by design. |
+| [cli-table3](https://github.com/cli-table/cli-table3) | Table rendering with auto-width | **Use** | Dominant choice. Handles Unicode, alignment, colour-passthrough cleanly. |
+| `date-fns` (already a dep) | Relative-date parsing (`30d`, `2w`) | **Use** | Already present. Hand-roll a small parser for `Nd`/`Nw`/`Nm` plus ISO8601. |
+| [node-jq](https://github.com/sanack/node-jq) / shell-out to `jq` | Inline JSON filtering (`--jq`) | **Skip v1** | Users can pipe `\| jq` externally. Adds a native dep for negligible benefit. |
+| [ora](https://github.com/sindresorhus/ora) | Spinner for long ops | **Skip** | Queries against local SQLite are <1s. A spinner would flicker without purpose. |
+| [@inquirer/prompts](https://github.com/SBoudrias/Inquirer.js) | Interactive prompts | **Skip** | This is a non-interactive query CLI. `init` already owns interactive prompts. |
+| `yargs` / `oclif` / `clipanion` | Alternative CLI frameworks | **Skip** | `commander` is load-bearing; switching is pure churn. |
+
+---
+
+## Strategic decisions
+
+1. **Execution model — direct SQLite with a shared query-handler layer.** The CLI computes directly against the local database using the existing compute functions. No `serve` required. To prevent CLI↔API divergence, the envelope composition (meta assembly, sample-N, prereq propagation, `data` + `meta` shape) moves into a shared module that both the HTTP routes and the CLI commands call. Neither side formats responses independently. Alternative rejected: "HTTP client only" — requires a running server, adds a network layer, and duplicates the response-shaping code on the client.
+
+2. **Flat subcommand shape.** `dev-metrics get <metric>`, `list`, `trend <metric>`, `pr <id>`, `issue <key>`, `scope`, `boards`, `catalog`. Alternative rejected: nested resource groups (`metrics get …`, `drill pr …`, `meta scope`) — more typing, more ceremony, no clarity win at this size.
+
+3. **TTY-aware default output format.** Table + colour when stdout is a TTY; JSON envelope (matching HTTP) when piped. Explicit `--json` / `--table` / `--csv` override the auto-detection. Alternative rejected: always require `--format` — ceremony for both interactive and scripted use.
+
+4. **Sensible `--from` / `--to` defaults.** `--from` defaults to 30 days ago; `--to` defaults to now. Env vars (`DEV_METRICS_FROM`, `DEV_METRICS_TO`, `DEV_METRICS_REPOS`, `DEV_METRICS_JIRA_PROJECTS`, `DEV_METRICS_TEAM`) override defaults; explicit flags override env. Alternative rejected: always-required `--from` — matches HTTP strictness but raises interactive friction.
+
+5. **Distribution rendering.** One-line-per-distribution: `pr_cycle_pickup  n=47 🟡  min=60s  p50=10m  p85=35m  p95=1h20m` with `d/h/m/s` pretty-formatting of durations. Dense, readable, pipeable. Alternative rejected: separate table per distribution — heavier for no gain.
+
+6. **Filter flag names match server query params 1:1.** `--from`, `--to`, `--repos`, `--jira-projects`, `--team`, `--include-bots`, `--business-hours`, `--board-id`. Shorthand `-f` / `-t` for the two most-common filters. CSV format for multi-value. Alternative rejected: CLI-native short aliases — divergence from API docs, higher cognitive load.
+
+7. **Discoverable metric catalogue.** `dev-metrics list` shows a 4-column table (ID, category, SPACE, one-line definition). `list --verbose` adds formula + prereqs + proxy disclosures. `<metric> --help` shows per-metric detail plus example invocation. Alternative rejected: `--help`-only — poor discoverability for 36 metrics.
+
+8. **Structured exit codes.** `0` success, `1` unexpected, `2` misuse (unknown metric, bad flag), `3` prereq missing (board not configured, no deployments for DORA), `4` DB not initialised (`sync_watermarks` empty — parallel to `serve`'s refuse-to-start behaviour). Alternative rejected: `0`/`1` only — less script-friendly.
+
+9. **Scope, boards, and catalog as first-class nouns.** `dev-metrics scope` mirrors `/api/scope-summary`; `dev-metrics boards` mirrors `/api/boards`; `dev-metrics catalog` mirrors `/api/metrics/catalog`. Alternative rejected: fold into `list` — obscures the metadata surface.
+
+10. **Colour + Unicode with fallbacks.** ANSI colour via `chalk` when `stdout.isTTY && !process.env.NO_COLOR`. Unicode n-badges (🟢 / 🟡 / 🔴); plain ASCII fallback (`OK` / `!` / `!!`) when locale doesn't appear UTF-8-capable. Alternative rejected: ASCII-only — the web UI is already Unicode-forward.
+
+---
+
+## Acceptance Criteria (outcome-level)
+
+1. An operator can pull any of the 36 metrics with a single command and zero URL assembly.
+2. `dev-metrics list` discovers every metric with ID, category, SPACE dimensions, and a one-liner — and fits within a 40-row terminal.
+3. Default output is a human table when stdout is a TTY; JSON envelope matching the HTTP response shape when piped.
+4. `--json`, `--table`, and `--csv` flags provide explicit format overrides.
+5. Filter flags match the server's filter schema 1:1; multi-value filters accept CSV input.
+6. `--from` defaults to 30 days ago; `--to` defaults to now. `DEV_METRICS_FROM` / `DEV_METRICS_TO` / `DEV_METRICS_REPOS` / `DEV_METRICS_JIRA_PROJECTS` / `DEV_METRICS_TEAM` override defaults; explicit flags override env.
+7. The CLI reads directly from SQLite via the existing compute functions; `serve` is not required.
+8. The CLI output envelope (`data` + `meta`) and the HTTP output envelope for the same metric + filters are byte-shape-identical, produced by a single shared query-handler function — changing one updates the other.
+9. `dev-metrics pr <id>` and `dev-metrics issue <key>` emit the same envelope as `/api/pulls/:id` and `/api/issues/:key`.
+10. `dev-metrics trend <metric> [--percentile p50|p75|p85|p95] [--weeks N]` emits week-start + value rows.
+11. `dev-metrics scope` emits the same shape as `/api/scope-summary`.
+12. `dev-metrics boards` lists ingested Jira boards for use with `--board-id` on CFD / time-in-status queries.
+13. `dev-metrics catalog` emits the same shape as `/api/metrics/catalog`.
+14. Exit codes: `0` success; `1` unexpected error; `2` misuse; `3` prereq missing; `4` DB not initialised / `sync_watermarks` empty.
+15. Sample-size n-badge appears inline in table (🟢 / 🟡 / 🔴 or ASCII fallback) and as `sampleN` in JSON; never elided.
+16. Prereq warnings surface on **stderr** with the same wording as the web UI; stdout stays clean for pipes.
+17. Anti-pattern guardrail: no engineer leaderboard command ships. Reviewer-load CLI surface, if exposed, respects the operational-triage framing.
+18. Colours apply only when `stdout.isTTY && !process.env.NO_COLOR`.
+19. `dev-metrics <metric> --help` surfaces definition, formula, prerequisites, proxy disclosure, SPACE dimensions, and an example invocation.
+
+---
+
+## Documentation Impact (high-level)
+
+- `README.md` — new "Query CLI" section with a worked example immediately after the quickstart.
+- `docs/metrics.md` — each metric entry gains an example `dev-metrics get <id> ...` invocation alongside the existing definition + formula + prereqs.
+- `CHANGELOG.md` — entry under `[Unreleased]`.
+- `docs/architecture.md` — a short "Two entry points: HTTP + CLI" subsection noting both funnel through the same shared query-handler layer.
+- `docs/anti-patterns.md` — reaffirm that the CLI does not add per-engineer leaderboard verbs.
+
+---
+
+## Out of Scope
+
+- **Remote CLI client** (CLI hitting a hosted `serve` instance). Local SQLite only for v1. If demand appears, a `--remote <url>` flag is a follow-up spec.
+- **Interactive REPL** (`dev-metrics repl`). Separate concern.
+- **Metric diffing across time windows in a single command** (`dev-metrics compare --from1 ... --from2 ...`). Neat idea, separate spec.
+- **Alerting / threshold DSL** (`dev-metrics alert if dora_lt.p85 > 7d`). Pairs with cron, deserves its own spec.
+- **Mutation commands beyond the existing `init` / `sync` / `maintenance` / user-mapping PATCH.** This spec is read-only.
+- **Shell completion generation** if `commander`'s built-in turns out clunky — ship if easy, defer if not.
+- **Inline `--jq` flag.** Users can pipe to system `jq` externally. Revisit only if demand is real.

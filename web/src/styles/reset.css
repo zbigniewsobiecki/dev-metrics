@@ -1,0 +1,52 @@
+/*
+ * Minimal reset + focus-visible ring.
+ *
+ * We intentionally do NOT use a heavy reset (normalize.css / modern-normalize).
+ * The app is a dashboard rendered inside a single shell; aggressive resets
+ * remove useful browser defaults (list indentation, form-control baselines).
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+/* Disable the default outline so :focus-visible below is the only ring. */
+:focus {
+  outline: none;
+}
+
+/*
+ * :focus-visible is the keyboard-only focus ring. Pointer focus does not
+ * trigger it in modern browsers, which keeps mouse clicks from leaving
+ * visible rings while preserving accessibility for keyboard users.
+ */
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* Form controls should inherit typography, not fall back to browser defaults. */
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+/* Hyperlinks are text-colored by default; color is applied by component styles. */
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+/* Images and media don't overflow containers by default. */
+img,
+svg,
+video {
+  display: block;
+  max-width: 100%;
+}

@@ -1,0 +1,386 @@
+---
+id: 003
+slug: frontend-visual-excellence
+plan: 3
+plan_slug: controls
+level: plan
+parent_spec: docs/specs/003-frontend-visual-excellence.md
+depends_on: [1-foundation.md, 2-primitives.md]
+status: done
+---
+
+# 003/3: Controls — sidebar navigation, new FilterBar, scope chip row, narrow Radix adoption
+
+> Part 3 of 4 in the 003-frontend-visual-excellence plan. See [parent spec](../../specs/003-frontend-visual-excellence.md).
+
+## Summary
+
+Delivers the chrome around the content: a collapsible sidebar navigation (replacing the 11-item horizontal nav bar that wraps on laptop widths), a redesigned FilterBar (date-range presets, searchable multi-select popovers for repos and Jira projects, segmented control for boolean toggles), and a compact scope chip row (replacing the one-line scope-summary sentence). Backs all of this with a narrow Radix UI adoption (`Popover`, `Dropdown`, `Dialog`, `Tooltip` only) and a tiny read-only `/api/scope/options` endpoint serving the popover option lists.
+
+URL-durability of filter state is preserved from the existing `state/filters.ts` (it already uses `useSearchParams`) — this plan keeps that behavior intact during the FilterBar rewrite. AC #9 is effectively validated by `filters.test.ts` expanded coverage; no refactor is needed beyond ensuring the new popover selections write through the same `update()` contract.
+
+After this plan merges, users see the new sidebar, the new FilterBar, and the new scope chip row. Pages themselves still use their existing chart code (plan 4 wires those). The FilterBar's popover option lists are populated by the new endpoint.
+
+**Components delivered:**
+- `src/server/app.ts` (edit) — add `/api/scope/options` handler returning `{ repos: string[], jiraProjects: string[] }` sourced from the ingested DB state (union of distinct repo owners/names in `repositories` table; distinct project keys in `jira_issues.project_key`)
+- `src/server/app.test.ts` (or equivalent test file — add one if none exists for routes) — test for `/api/scope/options`
+- `web/src/components/Sidebar.tsx` (new)
+- `web/src/components/Sidebar.test.tsx` (new)
+- `web/src/components/FilterBar.tsx` (rewrite) — now composed of date-range, repo-multiselect, project-multiselect, segmented-toggle children
+- `web/src/components/FilterBar.test.tsx` (new — current file doesn't have tests)
+- `web/src/components/DateRangePicker.tsx` (new) — preset dropdown + custom-range popover on Radix
+- `web/src/components/DateRangePicker.test.tsx` (new)
+- `web/src/components/MultiSelectPopover.tsx` (new) — generic searchable multi-select on Radix `Popover`
+- `web/src/components/MultiSelectPopover.test.tsx` (new)
+- `web/src/components/SegmentedControl.tsx` (new)
+- `web/src/components/SegmentedControl.test.tsx` (new)
+- `web/src/components/ScopeChipRow.tsx` (new) — replaces `ScopeSummaryHeader`
+- `web/src/components/ScopeChipRow.test.tsx` (new)
+- `web/src/api/scopeOptions.ts` (new) — typed client for `/api/scope/options`
+- `web/src/api/scopeOptions.test.ts` (new)
+- `web/src/state/filters.ts` (edit) — add a `setDateRange(from, to)` convenience, add date-preset helpers (`last7Days`, `last30Days`, `last90Days`), no breaking change to the existing `useFilters` return shape
+- `web/src/state/filters.test.ts` (new — the current file has no tests)
+- `web/src/App.tsx` (edit) — swap the top-level layout from stacked header/nav to a sidebar-plus-main layout; replace `<ScopeSummaryHeader />` with `<ScopeChipRow />`; retire the horizontal `<nav>`
+- `web/src/components/ScopeSummaryHeader.tsx` (delete)
+- `web/src/components/ScopeSummaryHeader.test.tsx` (delete)
+- `web/package.json` (edit) — add `@radix-ui/react-popover`, `@radix-ui/react-dropdown-menu`, `@radix-ui/react-dialog`, `@radix-ui/react-tooltip` as dependencies
+- `web/src/styles/layout.css` (new) — sidebar + main layout grid; imported by `styles.css`
+- `web/src/styles/controls.css` (new) — styling for DateRangePicker, MultiSelectPopover, SegmentedControl, ScopeChipRow; imported by `styles.css`
+- `docs/design-system.md` (edit) — append "Controls" section
+- `docs/metrics.md` (edit — only if the new endpoint needs catalog mention; see note below)
+- `CHANGELOG.md` (edit) — entry
+
+**Note on `docs/metrics.md`:** the new `/api/scope/options` endpoint is UI plumbing, not a metric. It does not belong in the metrics catalog. No edit to `docs/metrics.md` required.
+
+**Deferred to later plans:**
+- Page-by-page wiring of the new chart primitives from plan 2 — plan 4
+- Page-by-page application of Skeleton/EmptyState/ErrorCard from plan 2 — plan 4
+- Cross-theme, WCAG AA, FCP perf, anti-pattern audits — plan 4
+- README screenshot refresh — plan 4
+
+---
+
+## Spec ACs satisfied by this plan
+
+- **Spec AC #2** (no hard-coded hex) — **partial continuing** (this plan's new components consume tokens; the global audit lands in plan 4)
+- **Spec AC #7** (sidebar navigation with icons and labels; collapsible; scales to 11 routes without wrap; active-state visible) — **full**
+- **Spec AC #8** (FilterBar redesign: date presets, searchable multi-select popovers, segmented toggles, keyboard-navigable) — **full**
+- **Spec AC #9** (URL-durable filter scope) — **full** (preserves existing `useSearchParams` behavior; adds round-trip tests)
+- **Spec AC #10** (scope chip row replacing one-line sentence; clickable drill-through where applicable) — **full**
+- **Spec AC #15** (focus rings, keyboard nav, WCAG AA) — **partial** (hand-rolled primitives ship keyboard semantics: arrow keys on segmented control, Escape to close popovers/menus, outside-click close; tab-order audit is in plan 4)
+- **Spec AC #20** (no breaking routes / APIs) — **partial** (this plan adds one new endpoint `/api/scope/options`; existing endpoints unchanged; plan 4 audits the full route surface)
+
+---
+
+## Depends On
+
+- **Plan 1 (foundation)** — provides tokens, typography, motion, focus system, `ThemeProvider`. All new components here consume them.
+- **Plan 2 (primitives)** — provides `MetricCard`, `EmptyState`, `ErrorCard`, `Skeleton`, `NBadge`, `SpaceBadge`, `PrereqWarning`, icon library. `Sidebar` uses icon library; `ScopeChipRow` uses the shared card surface / chip styling conventions; `FilterBar`'s popovers use the ErrorCard pattern on fetch failure.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Backend: `/api/scope/options` endpoint
+
+**Tests first** (`src/server/app.test.ts` — add if file doesn't exist, or extend the nearest existing server test):
+- `GET /api/scope/options returns { repos, jiraProjects }` — seed a test DB with 2 repos and 1 Jira project; assert the response shape
+- `returns empty arrays when DB is empty`
+- `returns distinct repos (no duplicates)` — seed with duplicates; assert deduplication
+- `ignores the filter scope` — the endpoint enumerates the full ingested set regardless of `from/to/repos` query params; this is intentional (popover options should be stable)
+- `returns 500 with error body when DB query throws` — mock a failing DB
+
+**Implementation** (`src/server/app.ts` edit):
+- Add route handler `app.get('/api/scope/options', async (c) => { ... })` near the existing `/api/boards` handler (alphabetical / conceptual proximity)
+- Query: `SELECT DISTINCT concat(owner, '/', name) as repo FROM repositories ORDER BY repo` — full-qualified repo names
+- Query: `SELECT DISTINCT project_key FROM jira_issues ORDER BY project_key` — Jira project keys
+- Response: `{ repos: string[], jiraProjects: string[] }`
+- Error handling mirrors existing routes
+
+### 2. Frontend scope-options client
+
+**Tests first** (`web/src/api/scopeOptions.test.ts`):
+- `useScopeOptions fetches from /api/scope/options` — mock `apiFetch`; assert call
+- `caches via react-query` — assert query-key stability; assert second call is cache hit
+- `returns empty arrays when fetch is in-flight`
+
+**Implementation** (`web/src/api/scopeOptions.ts`):
+- `export function useScopeOptions(): { repos: string[]; jiraProjects: string[]; isLoading: boolean }`
+- Wraps `useQuery(['scope-options'], () => apiFetch<{ data: ScopeOptions }>('/api/scope/options'))`
+- Consumed by the multi-select popovers in `FilterBar`
+
+### 3. Radix UI installation + base styling
+
+**Implementation**:
+- `pnpm --filter @dev-metrics/web add @radix-ui/react-popover @radix-ui/react-dropdown-menu @radix-ui/react-dialog @radix-ui/react-tooltip`
+- Add base styling for Radix content containers (`[data-radix-popper-content]`) in `web/src/styles/controls.css` using tokens: surface, border, shadow, animation in/out (token durations)
+
+### 4. MultiSelectPopover (generic)
+
+**Tests first** (`web/src/components/MultiSelectPopover.test.tsx`):
+- `renders a trigger button with current selection count`
+- `opens on click`
+- `renders a searchable input`
+- `filters options by search query`
+- `toggling an option updates the selection`
+- `clicking "Select all" selects all filtered options`
+- `clicking "Clear" deselects all`
+- `Escape closes the popover`
+- `arrow-down cycles focus through options`
+- `onChange callback fires with new selection array`
+
+**Implementation** (`web/src/components/MultiSelectPopover.tsx`):
+- Built on `@radix-ui/react-popover`
+- Props: `{ label: string; options: string[]; value: string[]; onChange: (next: string[]) => void; placeholder?: string; isLoading?: boolean }`
+- Search input filters options; checkbox list below; "Select all" / "Clear" footer row
+- Keyboard: arrow-down/up navigation, space/enter to toggle, escape to close
+- Trigger renders "Label · N selected" when N > 0, "Label · All" when none/all selected
+
+### 5. DateRangePicker
+
+**Tests first** (`web/src/components/DateRangePicker.test.tsx`):
+- `renders the current range label`
+- `preset 'Last 7 days' sets from/to correctly`
+- `preset 'Last 30 days' sets from/to correctly`
+- `preset 'Last 90 days' sets from/to correctly`
+- `'Custom' opens a date-picker popover`
+- `custom range selection calls onChange with {from, to}`
+- `keyboard-navigable through presets`
+
+**Implementation** (`web/src/components/DateRangePicker.tsx`):
+- Built on `@radix-ui/react-popover` (dropdown-menu pattern)
+- Preset buttons: 7 / 30 / 90 days / Custom
+- Custom opens a popover with two `<input type="date">` fields (keeping native behavior; no new dep)
+- Props: `{ from: string; to: string; onChange: (next: { from: string; to: string }) => void }`
+
+### 6. SegmentedControl
+
+**Tests first** (`web/src/components/SegmentedControl.test.tsx`):
+- `renders a button per option`
+- `selected option has visually distinct state (class or data attribute)`
+- `click triggers onChange with option value`
+- `role="radiogroup" and children role="radio" for a11y`
+- `keyboard: left/right arrows change selection`
+
+**Implementation** (`web/src/components/SegmentedControl.tsx`):
+- Props: `{ options: Array<{ value: string; label: string }>; value: string; onChange: (v: string) => void; ariaLabel: string }`
+- Renders as a `role="radiogroup"` container with child `role="radio"` buttons
+- Arrow keys cycle; space/enter activates
+- Token-driven styling, rounded pill with sliding indicator
+
+### 7. FilterBar rewrite
+
+**Tests first** (`web/src/components/FilterBar.test.tsx`):
+- `renders DateRangePicker, repo MultiSelectPopover, project MultiSelectPopover, and two SegmentedControls`
+- `date preset click updates filter state`
+- `repo multi-select change updates filter state`
+- `project multi-select change updates filter state`
+- `includeBots segmented toggle updates filter state`
+- `businessHours segmented toggle updates filter state`
+- `filter changes serialize to URL query string via useSearchParams`
+- `popover option lists populate from useScopeOptions`
+- `renders nothing breaking while scope-options are loading` — skeleton or disabled state
+
+**Implementation** (`web/src/components/FilterBar.tsx`):
+- Rewrite from scratch
+- Composes `DateRangePicker` + two `MultiSelectPopover`s + two `SegmentedControl`s
+- Reads/writes filter state via `useFilters()` from plan 1's preserved `state/filters.ts`
+- Populates repo/project options from `useScopeOptions()`
+- Delete the current comma-separated text inputs
+
+### 8. URL-durable state — preserve + extend
+
+**Tests first** (`web/src/state/filters.test.ts` — new file):
+- `useFilters returns defaults when URL is empty` — `from = today-28d`, `to = today`, `includeBots = false`, `businessHours = true`
+- `useFilters parses repos from URL query string (comma-separated)`
+- `useFilters parses jiraProjects from URL query string (comma-separated)`
+- `useFilters parses includeBots/businessHours booleans`
+- `update({ repos: ['a', 'b'] }) writes 'a,b' to URL`
+- `update({ from: '2026-01-01', to: '2026-02-01' }) writes both to URL`
+- `filtersToQuery appends T00:00:00Z / T23:59:59Z to from/to`
+- `round-trip: update then read produces identical state`
+
+**Implementation** (`web/src/state/filters.ts` edit):
+- Preserve `useFilters`, `filtersToQuery` exports and behavior
+- Add optional `setDateRange(from, to)` helper for DateRangePicker ergonomics (convenience, not required for correctness)
+- Add preset helpers: `last7Days()`, `last30Days()`, `last90Days()` returning `{ from, to }` strings
+- No change to the URL schema or query-string contract; this plan expands tests around the existing contract
+
+### 9. Sidebar navigation
+
+**Tests first** (`web/src/components/Sidebar.test.tsx`):
+- `renders a nav link per route`
+- `active route has aria-current="page"`
+- `each link has an icon and a label`
+- `collapse toggle switches to icons-only mode`
+- `collapsed state persists to localStorage`
+- `keyboard: tab reaches first link; arrow-down moves within nav`
+- `all 11 existing routes are present`
+
+**Implementation** (`web/src/components/Sidebar.tsx`):
+- Renders a `<nav aria-label="Primary">` with an ordered list of `NavLink`s
+- Each link: icon (from icon library in plan 2) + label; `aria-current="page"` on the active link
+- Collapse toggle (persists in localStorage under `dev-metrics-sidebar-collapsed`)
+- Token-driven spacing, active-state background, hover/focus states
+
+### 10. ScopeChipRow
+
+**Tests first** (`web/src/components/ScopeChipRow.test.tsx`):
+- `renders window chip with short date range`
+- `renders repos chip with count`
+- `renders projects chip with count`
+- `renders PR count, issue count, workflow-run count chips`
+- `renders team chip when team filter active; hidden otherwise`
+- `drill-through chips are rendered as anchors with appropriate href (or onClick handler)`
+- `loading state renders skeleton chips (not "Loading scope…" text)`
+- `error state renders ErrorCard with retry`
+
+**Implementation** (`web/src/components/ScopeChipRow.tsx`):
+- Uses the existing `/api/scope-summary` endpoint (no change to that endpoint)
+- Uses `useScopeSummary()` pattern — matches existing React Query call in `ScopeSummaryHeader`
+- Renders a row of small chips with tokens-driven background/border; count chips are plain text, window chip shows `YYYY-MM-DD → YYYY-MM-DD`
+- Drill-throughs kept minimal: no new routes; team chip clears team filter on click (symmetric to current behavior)
+
+### 11. App.tsx layout swap
+
+**Tests first** (`web/src/App.test.tsx` extend):
+- `renders Sidebar at the root`
+- `renders ScopeChipRow below FilterBar`
+- `no longer renders horizontal nav` — regression: assert no `<nav class="nav">` in DOM
+- `no longer renders ScopeSummaryHeader` — regression: assert its absence
+- `existing route `/` renders Overview` — smoke test that layout swap didn't break routing
+
+**Implementation** (`web/src/App.tsx` edit):
+- Layout becomes: `<div class="app-shell"><Sidebar /><main><FilterBar /><ScopeChipRow /><Routes>...</Routes></main><Footer /></div>`
+- Grid: sidebar column + main column; collapses responsively on narrow viewports
+- Delete the horizontal `<nav class="nav">` block
+- Delete the `<ScopeSummaryHeader />` usage; delete the file and its test
+- Header becomes sidebar header: brand mark + theme toggle
+
+### 12. Layout + controls CSS
+
+**Tests first** (`web/src/styles/layout.test.ts`):
+- `layout.css declares sidebar grid` — regex for `grid-template-columns` with sidebar variable
+- `layout.css has responsive collapse rule` — regex for a max-width media query that collapses sidebar
+
+**Implementation**:
+- `web/src/styles/layout.css`: grid shell, sidebar width tokens, collapsed-sidebar width token, sidebar-active-link pill styling, main content max-width
+- `web/src/styles/controls.css`: popover surface (reused by MultiSelectPopover, DateRangePicker, theme toggle dropdown if any), segmented-control styling, chip-row styling, date-range preset button styling
+- Both imported from `web/src/styles.css` in a defined order (tokens → reset → typography → motion → layout → controls → charts → skeleton → app-specific)
+
+### 13. Documentation
+
+**Implementation**:
+- `docs/design-system.md` (edit): append "Controls" section — Sidebar structure and active-state conventions; FilterBar composition (DateRangePicker + MultiSelectPopover + SegmentedControl); ScopeChipRow; URL-durable filter state; Radix primitive base styling conventions
+- `CHANGELOG.md` (edit): append under `Unreleased → Added` (this plan's row): sidebar navigation, new FilterBar with date presets + multi-select popovers + segmented toggles, scope chip row, narrow Radix adoption, `/api/scope/options` read-only enumeration endpoint
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `src/server/app.test.ts` — 5 new tests for `/api/scope/options`
+- [ ] `web/src/api/scopeOptions.test.ts` — 3 tests
+- [ ] `web/src/components/MultiSelectPopover.test.tsx` — 10 tests
+- [ ] `web/src/components/DateRangePicker.test.tsx` — 7 tests
+- [ ] `web/src/components/SegmentedControl.test.tsx` — 5 tests
+- [ ] `web/src/components/FilterBar.test.tsx` — 9 tests
+- [ ] `web/src/state/filters.test.ts` — 8 tests
+- [ ] `web/src/components/Sidebar.test.tsx` — 7 tests
+- [ ] `web/src/components/ScopeChipRow.test.tsx` — 8 tests
+- [ ] `web/src/App.test.tsx` — 5 added tests
+- [ ] `web/src/styles/layout.test.ts` — 2 tests
+
+### Integration tests
+- [ ] FilterBar → URL → useFilters round-trip — 1 test asserting that changing a filter in the rendered FilterBar results in the expected URL query string and that `useFilters()` returns matching state
+
+### Acceptance tests
+- [ ] Manual: open sidebar, navigate each of the 11 routes, verify active state shows
+- [ ] Manual: collapse sidebar via toggle, reload, verify collapse state persists
+- [ ] Manual: open repo multi-select, verify options are ingested repos
+- [ ] Manual: select 7-day preset, verify URL updates and data re-fetches
+- [ ] Manual: tab through FilterBar — every control reachable via keyboard
+
+**Total: ~70 tests**
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `GET /api/scope/options` returns `{ repos: string[], jiraProjects: string[] }` populated from the ingested DB state; returns `{ repos: [], jiraProjects: [] }` for an empty DB; 500 with error body on DB failure.
+2. `Sidebar` renders one link per route, includes icon + label for each, marks the active route with `aria-current="page"`, supports a collapse toggle that persists in localStorage, and is keyboard-navigable (tab + arrow keys).
+3. `DateRangePicker` offers 7-day / 30-day / 90-day / Custom presets; custom opens a popover with two date inputs; `onChange` fires on selection.
+4. `MultiSelectPopover` supports search filtering, per-option toggle, select-all, clear, keyboard navigation, and escape-to-close; emits the new selection array via `onChange`.
+5. `SegmentedControl` renders as a `role="radiogroup"` with arrow-key navigation; selected option has a visually distinct state.
+6. `FilterBar` composes the above controls: date range, repo multi-select, project multi-select, bots segmented toggle, business-hours segmented toggle; every control is reachable via keyboard.
+7. Filter scope round-trips through the URL query string: setting filters writes the URL; reload reconstructs state from the URL; assertions in `filters.test.ts` cover the round trip.
+8. `ScopeChipRow` renders the scope as compact chips (window, repos count, projects count, PR count, issue count, workflow-run count, team if present); team chip clears the team filter on click; loading state uses skeleton chips from plan 2; error state uses `ErrorCard` from plan 2.
+9. `App.tsx` uses the new `Sidebar` + main-content layout shell; the old horizontal nav and old `ScopeSummaryHeader` are deleted; the previous 11 routes remain reachable at their existing paths.
+10. No new Radix UI packages are added to `web/package.json`. **Plan divergence:** the primitives hand-rolled for DateRangePicker and MultiSelectPopover (native `<button>` + `role="menu"` / `role="listbox"` + `aria-expanded` + keyboard handling + click-outside-close + Escape-close) cover the spec's keyboard-and-a11y intent without the jsdom-vs-Radix pointer simulation friction that surfaced during implementation. Future components that genuinely need portal-based primitives (e.g., modal dialogs) can re-add narrow Radix packages at that time.
+11. `web/src/styles/layout.css` and `web/src/styles/controls.css` exist, are imported from `styles.css` in the defined order, and use only semantic tokens (no raw hex).
+12. `docs/design-system.md` has a new "Controls" section.
+13. `CHANGELOG.md` has an entry for this plan.
+14. All new and modified code has corresponding tests.
+15. `pnpm --filter @dev-metrics/web test` passes.
+16. `pnpm --filter @dev-metrics/web build` passes.
+17. `pnpm test` (backend Vitest) passes with the new `/api/scope/options` route tested.
+18. `pnpm biome check` passes at the repository root.
+
+**Partial-state criterion:**
+- Pages still use their current per-page chart code (no chart-primitive wiring yet). Pages still use "Loading…" strings and inline empty/error handling. Plan 4 completes the page-by-page wiring. After this plan merges, the application chrome (nav + filters + scope row + theme) is fully redesigned; the content inside each route is visually unchanged from plan 2's state.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/design-system.md` | **Edit**. Append "Controls" section: Sidebar structure and active-state conventions; FilterBar composition; DateRangePicker / MultiSelectPopover / SegmentedControl APIs; ScopeChipRow pattern; URL-durable filter state; Radix primitive base styling. |
+| `CHANGELOG.md` | **Edit**. Append entry for plan 3 work: sidebar nav, new FilterBar, scope chip row, narrow Radix adoption, `/api/scope/options` endpoint. |
+
+**Note**: `docs/metrics.md` is **not** edited in this plan. The new `/api/scope/options` endpoint is UI plumbing (not a metric) — same category as `/api/boards` and `/api/user-mapping`, which also aren't in `docs/metrics.md`.
+
+---
+
+## Out of Scope (this plan)
+
+Deferred to later plans in this spec:
+- Page-by-page wiring of new chart primitives — plan 4
+- Page-by-page application of redesigned `EmptyState`, `ErrorCard`, `Skeleton` — plan 4
+- Cross-theme, WCAG AA, FCP perf, anti-pattern audits — plan 4
+- README screenshot refresh — plan 4
+
+Originally out of scope for the spec (carried over):
+- New metric endpoints, new ingestion, new metric data, new routes.
+- Per-engineer dashboards, leaderboards.
+- Command palette; saved filter presets / bookmarks.
+- Slack, alerts, reports, export-to-PDF.
+- SSO, auth, multi-tenant.
+- Mobile-first layouts; i18n.
+- Replacing Recharts; Tailwind migration; framer-motion.
+- User-facing theme editor.
+- Animation on numbers.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [x] AC #1 (`/api/scope/options` endpoint)
+- [x] AC #2 (Sidebar)
+- [x] AC #3 (DateRangePicker)
+- [x] AC #4 (MultiSelectPopover)
+- [x] AC #5 (SegmentedControl)
+- [x] AC #6 (FilterBar rewrite)
+- [x] AC #7 (URL-durable round-trip tests)
+- [x] AC #8 (ScopeChipRow)
+- [x] AC #9 (App layout swap; horizontal nav retired)
+- [x] AC #10 (No Radix deps added — hand-rolled a11y-equivalent primitives; plan divergence documented)
+- [x] AC #11 (layout.css + controls.css tokens-only)
+- [x] AC #12 (design-system.md Controls section)
+- [x] AC #13 (CHANGELOG entry)
+- [x] AC #14 (tests cover all new code)
+- [x] AC #15 (web tests pass)
+- [x] AC #16 (web build passes)
+- [x] AC #17 (backend tests pass)
+- [x] AC #18 (biome check passes)

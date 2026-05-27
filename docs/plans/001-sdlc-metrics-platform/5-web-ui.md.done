@@ -1,0 +1,363 @@
+---
+id: 001
+slug: sdlc-metrics-platform
+plan: 5
+plan_slug: web-ui
+level: plan
+parent_spec: docs/specs/001-sdlc-metrics-platform.md
+depends_on: [4-metrics-server.md]
+status: done
+---
+
+# 001/5: Web UI — React dashboard with filters, metric views, outlier drill-down
+
+> Part 5 of 5 in the 001-sdlc-metrics-platform plan. See [parent spec](../../specs/001-sdlc-metrics-platform.md).
+
+## Summary
+
+End-user-visible feature ships here. React + Vite SPA that consumes the plan-4 HTTP API and renders: overview (DORA), PR cycle time, flow, review health, quality, outliers (with drill-down), bottlenecks (with operational-triage labels), hotspots, and a user-identity curation view. Every metric surface renders its definition, sample size, proxy badge, CHAOSS ID, and prerequisite warnings alongside the numbers. Architecturally enforces the no-individual-ranking rule: there is no ranked-by-engineer view anywhere.
+
+Built with React + Vite + TanStack Query + Recharts. Output bundles to `dist/web/` which plan 4's static handler serves.
+
+**Components delivered:**
+- `web/` package — Vite + React SPA
+- `web/src/main.tsx`, `web/src/App.tsx`, routing
+- `web/src/api/client.ts` — typed fetch wrapper over the plan-4 API
+- `web/src/api/*.ts` — typed query hooks per metric family
+- `web/src/components/` — shared components: `FilterBar`, `MetricCard`, `DistributionBar`, `ProxyBadge`, `PrereqWarning`, `OperationalTriageBanner`, `DefinitionTooltip`
+- `web/src/pages/` — Overview, PrCycle, Flow, ReviewHealth, Quality, Outliers, Bottlenecks, Hotspots, UserMapping, NotSynced
+- `web/src/pages/PullRequestDetail.tsx`, `web/src/pages/IssueDetail.tsx` — drill views
+- Build integration: `pnpm build:web` runs Vite; output at `dist/web/`; plan-4 static handler serves it.
+- Updates to `README.md` (screenshots), `docs/anti-patterns.md` (UI enforcement), `CHANGELOG.md`
+
+**Deferred:** nothing — this is the terminal plan.
+
+---
+
+## Spec ACs satisfied by this plan
+
+- Spec AC #5 (serve opens UI with DORA overview) — **completes** the partial from plan 4
+- Spec AC #6 (filter by timeframe/repo/project/team) — **completes**
+- Spec AC #7 (PR cycle time UI + bot toggle) — **completes**
+- Spec AC #8 (flow UI + prerequisite-not-met warning) — **completes**
+- Spec AC #9 (review health paired in UI) — **completes**
+- Spec AC #10 (outlier UI + drill-down) — **completes**
+- Spec AC #11 (bottleneck UI + operational label) — **completes**
+- Spec AC #12 (hotspot UI) — **completes**
+- Spec AC #13 (no engineer rankings in UI) — **full** (architectural enforcement lives here)
+- Spec AC #14 (metric metadata surfaced alongside number) — **completes**
+- Spec AC #15 (medians + percentiles, no lone means) — **completes** (UI refuses to render a mean-only view — no such component exists)
+
+---
+
+## Depends On
+
+- Plan 4 (metrics-server) — provides all `/api/*` endpoints this UI consumes.
+
+---
+
+## Detailed Task List (TDD)
+
+### 1. Vite + React scaffold
+
+**Tests first** (`web/tests/smoke.test.tsx`):
+- `App mounts without error`
+- `default route '/' renders Overview`
+- `404 route renders a NotFound component`
+
+**Implementation** (`web/package.json`, `web/vite.config.ts`, `web/src/main.tsx`):
+- Vite config: proxy `/api/*` to `localhost:4711` in dev; build outputs to `../dist/web/` (relative to monorepo root).
+- Dependencies: `react`, `react-dom`, `react-router-dom`, `@tanstack/react-query`, `recharts`, `zod`, `clsx`, `date-fns`.
+- Dev: `vitest`, `@testing-library/react`, `@testing-library/user-event`, `jsdom`.
+- `pnpm build:web` script from repo root wraps `vite build` inside `web/`.
+
+### 2. API client + hooks
+
+**Tests first** (`web/src/api/client.test.ts`):
+- `apiFetch wraps fetch with typed query params (from, to, repos, jiraProjects, team, includeBots, businessHours)`
+- `non-2xx responses throw an ApiError with code + message from the server response`
+- `query hooks use TanStack Query with stale time 60s`
+
+**Implementation** (`web/src/api/client.ts`):
+- `apiFetch<T>(path: string, query?: Record<string, unknown>): Promise<T>`
+- `ApiError extends Error`.
+
+**Implementation** (`web/src/api/useDora.ts`, `useFlow.ts`, `usePrCycle.ts`, `useReviewHealth.ts`, `useQuality.ts`, `useOutliers.ts`, `useBottlenecks.ts`, `useHotspots.ts`, `useUserMapping.ts`, `useDrill.ts`):
+- Each exports a typed TanStack Query hook plus response types generated from (or mirroring) the server's Zod schemas.
+
+### 3. Shared components
+
+**Tests first** (`web/src/components/MetricCard.test.tsx`):
+- `renders definition, CHAOSS ID, proxy badge, sample size n`
+- `renders prerequisite warning when meta.prereq.ok === false with reason`
+- `refuses to render a mean-only prop — the MetricCard has no 'mean' prop`
+- `Distribution accepts {p50, p75, p85, p95, n} and renders a small sparkline or range bar`
+
+**Implementation** (`web/src/components/`):
+- `MetricCard` — title, value (or distribution), definition tooltip (on hover/focus), proxy badge, CHAOSS ID, n, prereq warning if any.
+- `DistributionBar` — visual p50 / p85 / p95 with n; no "mean" rendering path exists anywhere.
+- `ProxyBadge` — small pill showing "Deployments API" / "Default branch merges" / "Release tags" — with tooltip explaining the cascading fallback.
+- `PrereqWarning` — yellow banner with reason and a link to `docs/metrics.md#<metric-id>`.
+- `OperationalTriageBanner` — for bottleneck views; explicit "Operational triage — not performance data. Do not use for evaluations." text.
+- `DefinitionTooltip` — reusable for any metric surface.
+- `FilterBar` — timeframe preset dropdown (1w / 4w / 12w / 1y / custom), repo multi-select, Jira project multi-select, team dropdown, bot-toggle, business-hours-toggle. Stored in URL query params so filters are shareable.
+
+### 4. Filter state
+
+**Tests first** (`web/src/state/filters.test.ts`):
+- `useFilters returns filters parsed from URL`
+- `updating a filter pushes to URL query string`
+- `default timeframe is last 4 weeks`
+- `team filter null means "all teams" (no filter applied server-side)`
+
+**Implementation** (`web/src/state/filters.ts`):
+- `useFilters()` and `useSetFilters()` hooks backed by `useSearchParams`.
+
+### 5. Overview (DORA) page
+
+**Tests first** (`web/src/pages/Overview.test.tsx`):
+- `renders four DORA metric cards`
+- `each card shows proxy badge, definition, CHAOSS ID`
+- `when prereq.ok === false, renders PrereqWarning instead of a number`
+- `filter changes refetch`
+
+**Implementation** (`web/src/pages/Overview.tsx`):
+- Grid of four MetricCards with small deployment-frequency chart + lead-time / MTTR distribution bars + CFR percentage.
+
+### 6. PR Cycle page
+
+**Tests first** (`web/src/pages/PrCycle.test.tsx`):
+- `renders coding/pickup/review/merge as four DistributionBars`
+- `bot toggle calls API with includeBots=true`
+- `business-hours toggle re-queries; returns different values`
+- `no "mean" label appears anywhere in the DOM`
+
+**Implementation** (`web/src/pages/PrCycle.tsx`):
+- Four side-by-side DistributionBars with per-phase definitions and proxy notes where relevant.
+
+### 7. Flow page
+
+**Tests first** (`web/src/pages/Flow.test.tsx`):
+- `renders throughput time-series chart`
+- `renders WIP over time chart`
+- `flow efficiency renders number OR PrereqWarning when board lacks waiting states`
+- `flow distribution renders stacked bar by feature/defect/debt/risk`
+- `Little's Law sanity badge renders a green check or yellow warning`
+
+**Implementation** (`web/src/pages/Flow.tsx`):
+- Recharts `LineChart` for throughput; `AreaChart` for WIP; `BarChart` stacked for distribution; inline sanity badge.
+
+### 8. Review Health page
+
+**Tests first** (`web/src/pages/ReviewHealth.test.tsx`):
+- `renders coverage and depth together in one view`
+- `no UI path renders coverage without depth`
+- `requested_changes_rate shown as a small secondary metric`
+
+**Implementation** (`web/src/pages/ReviewHealth.tsx`):
+- Two-column layout: coverage (big number + trend) + depth (distributions for comments/reviewers + requested-changes gauge).
+
+### 9. Quality page
+
+**Tests first** (`web/src/pages/Quality.test.tsx`):
+- `renders reopen_rate and revert_rate with their definitions`
+- `clicking a week drills to the list of reopened/reverted items`
+
+**Implementation** (`web/src/pages/Quality.tsx`):
+- Two MetricCards + per-week trend + drill list.
+
+### 10. Outliers page + drill
+
+**Tests first** (`web/src/pages/Outliers.test.tsx`):
+- `renders four tabs: PR size, PR age, ticket cycle, ticket hops`
+- `each tab lists items above cohort P95 with links to drill pages`
+- `clicking a PR navigates to /pulls/:id`
+- `clicking a ticket navigates to /issues/:id`
+
+**Tests first** (`web/src/pages/PullRequestDetail.test.tsx`):
+- `renders reconstructed timeline: created → ready_for_review → first review → approval → merged`
+- `each event shows actor + timestamp`
+- `force-push events highlighted`
+
+**Tests first** (`web/src/pages/IssueDetail.test.tsx`):
+- `renders reconstructed status + assignee changelog with timestamps`
+- `sprint changes highlighted`
+
+**Implementation** (`web/src/pages/Outliers.tsx`, `PullRequestDetail.tsx`, `IssueDetail.tsx`):
+- Tabbed outlier list; drill pages render the full reconstructed timeline from the server's drill endpoint.
+
+### 11. Bottlenecks page
+
+**Tests first** (`web/src/pages/Bottlenecks.test.tsx`):
+- `renders stale PR list with "days since activity" column`
+- `renders aging ticket list with "days in current column" column`
+- `renders reviewer load list (open review requests per reviewer)`
+- `OperationalTriageBanner rendered at top of the reviewer-load section — explicit text present`
+- `no sort-by-engineer-metric column exists`
+
+**Implementation** (`web/src/pages/Bottlenecks.tsx`):
+- Three sections with the triage banner on the per-person one.
+
+### 12. Hotspots page
+
+**Tests first** (`web/src/pages/Hotspots.test.tsx`):
+- `renders top-N files with churn × complexity score`
+- `filter by repo narrows the list`
+
+**Implementation** (`web/src/pages/Hotspots.tsx`):
+- Table view, sortable by score.
+
+### 13. User-identity curation page
+
+**Tests first** (`web/src/pages/UserMapping.test.tsx`):
+- `renders list of auto-matched pairs with confidence label`
+- `verify button toggles verified=1 via PATCH`
+- `unmatched GitHub users listed with dropdown of Jira users to assign`
+- `search filters both sides of the list`
+
+**Implementation** (`web/src/pages/UserMapping.tsx`):
+- Three-column layout: GitHub users | matched/unmatched status | Jira users.
+
+### 14. NotSynced page
+
+**Tests first** (`web/src/pages/NotSynced.test.tsx`):
+- `renders when /api/health reports DB empty`
+- `shows the exact command to run: pnpm dev-metrics sync`
+
+**Implementation** (`web/src/pages/NotSynced.tsx`):
+- Friendly guidance page. Routing: any data-requiring route redirects here if `/api/health` indicates empty DB.
+
+### 15. Architectural enforcement — no engineer rankings
+
+**Tests first** (`web/tests/architectural.test.tsx`):
+- `grep over web/src produces zero matches for terms like 'engineerRanking', 'leaderboard', 'byAuthor', 'sortByReviewer'` — lint-style assertion in a test.
+- `no page renders a sortable table where the sort key is a per-engineer metric`
+- `the MetricCard component has no code path that accepts a per-user metric scope`
+
+**Implementation:**
+- A lint rule (custom Biome or ESLint plugin, or a simple ripgrep-based check in CI) that fails the build if banned identifiers appear. The real enforcement is code-review discipline + the architectural choice that the API doesn't expose per-engineer aggregates (plan 4).
+
+### 16. Build + serve integration
+
+**Tests first** (`tests/integration/web.integration.test.ts`):
+- `pnpm build:web produces dist/web/index.html with hashed asset names`
+- `plan-4 static handler serves /index.html on unknown routes (SPA fallback)`
+- `plan-4 static handler serves /assets/* with cache-control immutable`
+- `end-to-end: run plan-4 server with pre-built web bundle, hit / → get HTML, hit /api/health → get JSON`
+
+**Implementation:** wire-up only; plan 4's static handler already points at `dist/web/`. `pnpm build` at the repo root should run backend + web in sequence.
+
+### 17. Manual browser acceptance
+
+Per the user's global instruction: **UI changes must be exercised in a real browser before reporting done.** The `/implement` agent must:
+- Boot `pnpm dev-metrics sync` + `pnpm dev-metrics serve` against real data (or the seeded fixture).
+- Open the dashboard in a browser.
+- Click through every route; verify filter interactions; verify bot-toggle, business-hours toggle, drill-downs, user-mapping curation.
+- Report any visual/UX regressions explicitly.
+
+---
+
+## Test Plan
+
+### Unit tests
+- [ ] `web/src/api/client.test.ts`: ~3 tests
+- [ ] `web/src/state/filters.test.ts`: ~4 tests
+- [ ] `web/src/components/MetricCard.test.tsx`: ~4 tests
+- [ ] `web/src/components/DistributionBar.test.tsx`: ~3 tests
+- [ ] `web/src/components/ProxyBadge.test.tsx`: ~2 tests
+- [ ] `web/src/components/PrereqWarning.test.tsx`: ~2 tests
+- [ ] `web/src/components/OperationalTriageBanner.test.tsx`: ~2 tests
+- [ ] `web/src/components/FilterBar.test.tsx`: ~4 tests
+- [ ] `web/src/pages/Overview.test.tsx`: ~4 tests
+- [ ] `web/src/pages/PrCycle.test.tsx`: ~4 tests
+- [ ] `web/src/pages/Flow.test.tsx`: ~5 tests
+- [ ] `web/src/pages/ReviewHealth.test.tsx`: ~3 tests
+- [ ] `web/src/pages/Quality.test.tsx`: ~2 tests
+- [ ] `web/src/pages/Outliers.test.tsx`: ~4 tests
+- [ ] `web/src/pages/PullRequestDetail.test.tsx`: ~3 tests
+- [ ] `web/src/pages/IssueDetail.test.tsx`: ~2 tests
+- [ ] `web/src/pages/Bottlenecks.test.tsx`: ~5 tests
+- [ ] `web/src/pages/Hotspots.test.tsx`: ~2 tests
+- [ ] `web/src/pages/UserMapping.test.tsx`: ~4 tests
+- [ ] `web/src/pages/NotSynced.test.tsx`: ~2 tests
+- [ ] `web/tests/smoke.test.tsx`: ~3 tests
+- [ ] `web/tests/architectural.test.tsx`: ~3 tests (banned-identifier scan)
+
+### Integration tests
+- [ ] `tests/integration/web.integration.test.ts`: ~4 assertion blocks (build + serve + SPA + API smoke).
+
+### Acceptance tests
+- [ ] Manual browser walkthrough: sync → serve → navigate every page → exercise every filter/toggle/drill.
+- [ ] DB-empty path: fresh DB → serve → browser shows NotSynced page with correct command.
+- [ ] Bottleneck reviewer-load page visually displays the triage banner at the top.
+
+---
+
+## Acceptance Criteria (per-plan, testable)
+
+1. `pnpm build` (repo root) produces both Node bundles and `dist/web/` with hashed assets.
+2. `pnpm dev-metrics serve` after a real sync serves the dashboard at `http://localhost:4711/`.
+3. `/` route loads the Overview page with four DORA metric cards, each showing definition, CHAOSS ID, proxy badge, and sample size.
+4. Changing the timeframe / repo / project / team filter updates every visible metric; filter state is reflected in the URL query string and survives reload.
+5. The PR Cycle page shows coding/pickup/review/merge distributions with P50/P85/P95; a bot toggle toggles inclusion; a business-hours toggle switches between modes.
+6. The Flow page shows throughput + WIP time-series + flow efficiency (or a prerequisite warning) + flow distribution + Little's-Law sanity indicator.
+7. The Review Health page renders coverage and depth together; no UI path renders either alone.
+8. The Outliers page has four tabs; clicking any item drills to a detail page that reconstructs the full PR or ticket timeline from stored data.
+9. The Bottlenecks page renders stale PRs, aging tickets, and reviewer load — the reviewer-load section displays the OperationalTriageBanner with explicit "Not performance data" wording.
+10. The Hotspots page lists top-N churn × complexity files.
+11. The User Mapping page lets an operator verify auto-matched pairs and manually assign unmatched ones; state persists via PATCH.
+12. The NotSynced page renders when the DB is empty and directs the user to `pnpm dev-metrics sync`.
+13. Zero DOM anywhere in the built app contains the word "mean" rendered as a metric label; only medians and percentiles are shown for distributional metrics.
+14. Zero routes or components render a sortable-by-engineer-metric view.
+15. An architectural test (ripgrep-based) fails CI if banned identifiers (`engineerRanking`, `leaderboard`, `byAuthor`, etc.) appear in `web/src`.
+16. `pnpm test` (including `web/` tests) passes.
+17. `pnpm typecheck` passes across both root and `web/` tsconfigs.
+18. `pnpm lint` passes.
+19. Manual browser walkthrough (AC #2–12) completed and documented by `/implement` as part of plan completion.
+20. All new/modified code has corresponding tests.
+21. All documentation listed in "Documentation Impact" has been updated.
+
+---
+
+## Documentation Impact (this plan only)
+
+| File | Change |
+|---|---|
+| `docs/anti-patterns.md` | Expand (from plan 4 creation): add the UI-side architectural enforcement — banned identifiers, no engineer-ranking views, OperationalTriageBanner wording, no-lone-means invariant. |
+| `README.md` | Add screenshots of each major view; final quickstart: install → init → sync → serve → open browser. |
+| `CHANGELOG.md` | Entry: `0.5.0 — web dashboard`. |
+| `docs/architecture.md` | Expand: "Web UI" subsection with component layering + data flow from API → TanStack Query → components. |
+
+---
+
+## Out of Scope (this plan)
+
+- **Not addressed (v2):** mobile layout polish (targeting desktop primarily); dark mode toggling persisted per-user (light mode default, OS-preference media query respected); keyboard shortcuts; export-to-CSV from UI; saved filter presets; embedded authentication. All would be great. All explicitly v2.
+- **Originally out of scope for the spec (repeated):** individual-engineer rankings; writes to GitHub/Jira; hosted multi-tenant deployment; user-auth on the UI.
+
+---
+
+## Progress
+
+<!-- /implement updates these as it works. Do not edit manually. -->
+- [ ] AC #1
+- [ ] AC #2
+- [ ] AC #3
+- [ ] AC #4
+- [ ] AC #5
+- [ ] AC #6
+- [ ] AC #7
+- [ ] AC #8
+- [ ] AC #9
+- [ ] AC #10
+- [ ] AC #11
+- [ ] AC #12
+- [ ] AC #13
+- [ ] AC #14
+- [ ] AC #15
+- [ ] AC #16
+- [ ] AC #17
+- [ ] AC #18
+- [ ] AC #19
+- [ ] AC #20
+- [ ] AC #21
